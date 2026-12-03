@@ -19,16 +19,16 @@ import {
   type Snapshot,
 } from '@limit-budget/core';
 import { Store } from '../shared/db.js';
-import { blocksCsv, daysCsv, modelsCsv, snapshotsCsv } from '../shared/export.js';
+import { blocksCsv, daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv } from '../shared/export.js';
 import { UsageService } from '../shared/service.js';
 import { budgetSettings } from '../shared/settings.js';
 
-const USAGE = `limit-budget — бюджетирование лимитов Claude / Codex
+const USAGE = `limit-budget — бюджетирование лимитов Codex
 
 Команды:
   status   [--json]                              текущее состояние: факт, цель, «доступно сейчас»
   stats    [--period day|week|2weeks|month] [--mode rolling|calendar] [--json]
-  export   --what snapshots|days|models|blocks [--format csv|json] [--out файл]
+  export   --what snapshots|days|models|tasks|blocks [--format csv|json] [--out файл]
            [--period …] [--mode …]
   replay   [--from ГГГГ-ММ-ДД] [--to ГГГГ-ММ-ДД] [--json]   прогнать сохранённую историю через калькулятор
   gaps     [--days 7] [--max-gap 5]              пропуски в снимках за период (критерий «7 дней без пропусков»)
@@ -36,7 +36,6 @@ const USAGE = `limit-budget — бюджетирование лимитов Clau
 
 Общие параметры:
   --db путь        файл базы (по умолчанию %APPDATA%\\LimitBudget\\usage.sqlite или LIMIT_BUDGET_DB)
-  --provider claude|chatgpt   (по умолчанию claude)
 `;
 
 type Args = { _: string[]; [k: string]: string | boolean | string[] };
@@ -88,13 +87,17 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
   mkdirSync(dirname(dbPath), { recursive: true });
   const store = new Store(dbPath);
   try {
-    const provider = str(args.provider, 'claude') as ProviderId;
+    const provider: ProviderId = 'chatgpt';
+    if (args.provider !== undefined && args.provider !== provider && args.provider !== 'codex') {
+      out('Доступен только Codex');
+      return 2;
+    }
     const kind = str(args.period, 'week') as PeriodKind;
     const mode = str(args.mode, 'rolling') as PeriodMode;
     const json = args.json === true || args.format === 'json';
 
     if (cmd === 'status') {
-      const service = offlineService(store, ['claude', 'chatgpt']);
+      const service = offlineService(store, [provider]);
       const view = service.getViewState();
       if (json) out(JSON.stringify(view, null, 2));
       else {
@@ -105,7 +108,7 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
           }
           const b = p.budget;
           out(
-            `${p.label}: 5ч ${pct(p.tick.u5h)} · доступно ${pct(b.available)} · нед ${pct(p.tick.u7d, 1)} / цель ${pct(b.target, 1)}` +
+            `${p.label} (${p.tick.source ?? 'история'}): 5ч ${pct(p.tick.u5h)} · доступно ${pct(b.available)} · нед ${pct(p.tick.u7d, 1)} / цель ${pct(b.target, 1)}` +
               `${b.mode === 'vacation' ? ' · ОТПУСК' : ''}${p.status === 'stale' ? ' · устарело' : ''}`,
           );
         }
@@ -116,12 +119,12 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
     if (cmd === 'stats') {
       const service = offlineService(store, [provider]);
       const s = service.getStats(provider, kind, mode);
-      if (json) out(JSON.stringify(s, null, 2));
+      if (json) out(JSON.stringify({ ...s, models: modelActivity(s) }, null, 2));
       else {
         out(`Период: ${kind} (${mode}), ${toZoned(s.from, 'UTC+3').dateKey} — ${toZoned(s.to, 'UTC+3').dateKey}`);
         out(`Прирост: 5ч ${s.totals.gain5h.toFixed(1)} п.п., неделя ${s.totals.gain7d.toFixed(1)} п.п.; окон ${s.totals.windows}; работа ${(s.totals.workMinutes / 60).toFixed(1)} ч`);
         for (const m of s.models) {
-          out(`  ${m.model}${m.effort ? ' / ' + m.effort : ''}${m.estimated ? ' (оценка)' : ''}: ${m.growthMinutes.toFixed(0)} мин, ${m.d5h.toFixed(1)} / ${m.d7d.toFixed(1)} п.п.`);
+          out(`  ${m.model}${m.effort ? ' / ' + m.effort : ''}: ${m.taskCount} задач, ${m.taskMinutes.toFixed(0)} мин`);
         }
       }
       return 0;
@@ -137,8 +140,14 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
         text = json ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
       } else {
         const stats = service.getStats(provider, kind, mode);
-        if (json) text = JSON.stringify(what === 'days' ? stats.days : what === 'models' ? stats.models : stats.blocks, null, 2);
-        else text = what === 'days' ? daysCsv(stats) : what === 'models' ? modelsCsv(stats) : blocksCsv(stats);
+        if (what === 'tasks') {
+          const tasks = service.localTasks(stats.from, stats.to);
+          text = json ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
+        } else if (json) {
+          text = JSON.stringify(what === 'days' ? stats.days : what === 'models' ? modelActivity(stats) : stats.blocks, null, 2);
+        } else {
+          text = what === 'days' ? daysCsv(stats) : what === 'models' ? modelsCsv(stats) : blocksCsv(stats);
+        }
       }
       if (typeof args.out === 'string') {
         writeFileSync(args.out, '﻿' + text, 'utf8');
@@ -211,8 +220,8 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
       const ticks = sim.advance(now);
       const rows: Snapshot[] = ticks.flatMap((t) => {
         const r: Snapshot[] = [];
-        if (t.u5h !== null) r.push({ ts: t.ts, provider: 'claude', window: '5h', bucket: 'all', usedPct: t.u5h, resetsAt: t.r5h, source: 'demo' });
-        if (t.u7d !== null) r.push({ ts: t.ts, provider: 'claude', window: '7d', bucket: 'all', usedPct: t.u7d, resetsAt: t.r7d, source: 'demo' });
+        if (t.u5h !== null) r.push({ ts: t.ts, provider, window: '5h', bucket: 'all', usedPct: t.u5h, resetsAt: t.r5h, source: 'demo' });
+        if (t.u7d !== null) r.push({ ts: t.ts, provider, window: '7d', bucket: 'all', usedPct: t.u7d, resetsAt: t.r7d, source: 'demo' });
         return r;
       });
       for (let i = 0; i < rows.length; i += 20000) store.insertSnapshots(rows.slice(i, i + 20000));

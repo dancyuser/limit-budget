@@ -1,20 +1,5 @@
 // Обезличенные образцы данных для контрактных тестов и демо-режима. Реальных идентификаторов, путей и текстов нет.
 
-/** Образец ответа эндпоинта использования claude.ai (форма из сторонних проектов; подтверждается на шаге 0). */
-export function claudeUsageFixture(now: number, u5h = 34, u7d = 41): unknown {
-  return {
-    five_hour: { utilization: u5h, resets_at: new Date(now + 2.5 * 3_600_000).toISOString() },
-    seven_day: { utilization: u7d, resets_at: new Date(now + 4 * 86_400_000).toISOString() },
-    seven_day_opus: null,
-    seven_day_sonnet: { utilization: 12.5, resets_at: new Date(now + 4 * 86_400_000).toISOString() },
-    extra_usage: { is_enabled: false, monthly_limit: null, used_credits: null, utilization: null },
-  };
-}
-
-export const CLAUDE_ORGS_FIXTURE: unknown = [
-  { uuid: '00000000-0000-4000-8000-000000000001', name: 'Personal', capabilities: ['chat'] },
-];
-
 /**
  * Образец rollout-лога Codex: строки JSONL с turn_context, началом и концом задач и rate_limits.
  * Времена привязаны к `now`, чтобы заглушка показывала правдоподобные данные в любой момент.

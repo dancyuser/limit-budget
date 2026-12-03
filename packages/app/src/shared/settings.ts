@@ -4,7 +4,6 @@ import {
   defaultSignalConfig,
   type BudgetSettings,
   type PeakProfile,
-  type ProviderId,
   type Schedule,
   type SignalConfig,
   type SignalKind,
@@ -41,10 +40,6 @@ export interface WidgetSettings {
   bounds?: WidgetBounds;
 }
 
-export interface ProviderConfig {
-  enabled: boolean;
-}
-
 export interface AppSettings {
   reserve: number;
   deviationPct: number;
@@ -57,17 +52,10 @@ export interface AppSettings {
   signals: SignalConfig;
   sounds: SoundSettings;
   notifications: boolean;
-  providers: Record<ProviderId, ProviderConfig>;
   widget: WidgetSettings;
   startWithWindows: boolean;
-  /** Запасной путь входа: взять сессию из хранилища Claude Desktop. Выключено, пока явно не включено. */
-  desktopSessionFallback: boolean;
   /** Сколько дней хранить сырую активность; снимки и дневные агрегаты хранятся бессрочно. */
   rawRetentionDays: number;
-  /** Организация claude.ai, найденная при первом входе. */
-  claudeOrgId: string | null;
-  /** Прокси для сетевых запросов: пусто — системный, `off` — без прокси, `10808` или `socks5://127.0.0.1:10808`. Ключ запуска --proxy важнее. */
-  proxy: string | null;
 }
 
 const SOUND_DEFAULTS: Record<SignalKind, SoundChoice> = {
@@ -87,19 +75,15 @@ export function defaultSettings(): AppSettings {
     deviationPct: 5,
     lowAvailablePct: 5,
     manualK: 0.15,
-    peak: defaultPeakProfile(),
+    peak: { ...defaultPeakProfile(), enabled: false },
     pollIntervalSec: 60,
     pauseThresholdMin: 3,
     signals: defaultSignalConfig(),
     sounds: { muted: false, volume: 0.6, perKind: structuredClone(SOUND_DEFAULTS) },
     notifications: true,
-    providers: { claude: { enabled: true }, chatgpt: { enabled: false } },
     widget: { expanded: false, opacity: 0.96, clickThrough: false, alwaysOnTop: true },
     startWithWindows: false,
-    desktopSessionFallback: false,
     rawRetentionDays: 90,
-    claudeOrgId: null,
-    proxy: null,
   };
 }
 
@@ -117,7 +101,11 @@ export function mergeSettings<T>(base: T, patch: unknown): T {
 }
 
 export function loadSettings(stored: unknown): AppSettings {
-  const merged = mergeSettings(defaultSettings(), stored);
+  const defaults = defaultSettings();
+  const supported = isObj(stored)
+    ? Object.fromEntries(Object.entries(stored).filter(([key]) => Object.hasOwn(defaults, key)))
+    : undefined;
+  const merged = mergeSettings(defaults, supported);
   // Защита от устаревших настроек: все сигналы и звуки должны быть описаны.
   for (const k of SIGNAL_KINDS) {
     merged.signals.enabled[k] ??= defaultSignalConfig().enabled[k];

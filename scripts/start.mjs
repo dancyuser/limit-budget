@@ -1,11 +1,9 @@
 // Запуск виджета из исходников с любыми ключами, без зависимости от оболочки.
 //
-//   node scripts/start.mjs --proxy 10808
-//   node scripts/start.mjs --proxy socks5://127.0.0.1:10808
 //   node scripts/start.mjs --demo
+//   node scripts/start.mjs --demo --smoke --smoke-offline
 //
-// Зачем не `npm start -- --proxy 10808`: в PowerShell `npm` — это npm.ps1, а PowerShell проглатывает `--`,
-// и ключ достаётся самому npm, а не программе. Здесь запускается обычный node.exe, ключи доходят как есть.
+// В PowerShell ключи после `npm start -- ...` могут достаться npm.ps1. Прямой запуск через Node передаёт их приложению.
 // Ключ --no-build пропускает сборку (если исходники не менялись).
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';

@@ -24,16 +24,15 @@ const tick = (min: number, u5h: number, u7d: number, r5h: number | null = null, 
 });
 
 describe('склейка снимков в тики', () => {
-  it('собирает окна и срезы по моделям на одном ts', () => {
+  it('собирает окна на одном ts и сохраняет источник', () => {
     const snaps: Snapshot[] = [
-      { ts: 1, provider: 'claude', window: '5h', bucket: 'all', usedPct: 10, resetsAt: 100, source: 't' },
-      { ts: 1, provider: 'claude', window: '7d', bucket: 'all', usedPct: 30, resetsAt: 200, source: 't' },
-      { ts: 1, provider: 'claude', window: '7d', bucket: 'sonnet', usedPct: 5, resetsAt: 200, source: 't' },
-      { ts: 2, provider: 'claude', window: '7d', bucket: 'all', usedPct: 31, resetsAt: 200, source: 't' },
+      { ts: 1, provider: 'chatgpt', window: '5h', bucket: 'all', usedPct: 10, resetsAt: 100, source: 't' },
+      { ts: 1, provider: 'chatgpt', window: '7d', bucket: 'all', usedPct: 30, resetsAt: 200, source: 't' },
+      { ts: 2, provider: 'chatgpt', window: '7d', bucket: 'all', usedPct: 31, resetsAt: 200, source: 't' },
     ];
     const ticks = groupTicks(snaps);
     expect(ticks).toHaveLength(2);
-    expect(ticks[0]).toMatchObject({ u5h: 10, r5h: 100, u7d: 30, r7d: 200, sonnet7d: 5 });
+    expect(ticks[0]).toMatchObject({ u5h: 10, r5h: 100, u7d: 30, r7d: 200, source: 't' });
     expect(ticks[1].u5h).toBeNull();
   });
 });
@@ -41,13 +40,19 @@ describe('склейка снимков в тики', () => {
 describe('прирост с учётом сброса окна', () => {
   it('рост и сброс', () => {
     expect(windowDelta(10, 14, 100, 100)).toEqual({ delta: 4, reset: false });
-    expect(windowDelta(80, 3, 100, 100)).toEqual({ delta: 3, reset: true });
+    expect(windowDelta(80, 3, 100, 100)).toEqual({ delta: 0, reset: false });
     expect(windowDelta(40, 45, 100, 100 + 5 * 60 * MINUTE)).toEqual({ delta: 45, reset: true });
     expect(windowDelta(null, 4, null, null).delta).toBe(0);
   });
 });
 
 describe('интервалы работы по росту процента', () => {
+  it('не считает восстановление запоздалого процента повторным расходом', () => {
+    const reset = t0 + 300 * MINUTE;
+    const ticks = [tick(0, 20, 0, reset), tick(1, 18, 0, reset), tick(2, 25, 0, reset)];
+    expect(growthIntervals(ticks).map((i) => i.d5h)).toEqual([5]);
+    expect(ticks[1].u5h).toBe(18);
+  });
   it('подряд идущие снимки с ростом склеиваются, длинная пауза разрывает', () => {
     const ticks = [
       tick(0, 0, 0),

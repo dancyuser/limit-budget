@@ -3,7 +3,7 @@ import type { BudgetSettings } from './budget.js';
 import { isPeak } from './peak.js';
 import { dailySeries, replay, speed7d as speed7dOf } from './replay.js';
 import { activeIntervals } from './schedule.js';
-import { estimateK, growthIntervals, kSamples, windowDelta } from './ticks.js';
+import { estimateK, growthIntervals, kSamples, quotaHistory, windowDelta } from './ticks.js';
 import {
   DAY,
   HOUR,
@@ -52,6 +52,8 @@ export interface VacationRange {
 }
 
 export interface StatsInput {
+  /** Отключает оценочную раскладку общей квоты по локальным задачам. */
+  attributeQuota?: boolean;
   ticks: Tick[];
   tasks: TaskRecord[];
   samples: ModelSample[];
@@ -171,7 +173,7 @@ export function computeStats(input: StatsInput): UsageStats {
   // Тики периода плюс один предыдущий — как база для первого прироста.
   let first = input.ticks.findIndex((t) => t.ts >= from);
   if (first === -1) first = input.ticks.length;
-  const ticks = input.ticks.slice(Math.max(0, first - 1)).filter((t) => t.ts <= to);
+  const ticks = quotaHistory(input.ticks.filter((t) => t.ts <= to)).slice(Math.max(0, first - 1));
   const inRange = ticks.filter((t) => t.ts >= from);
 
   // Суммарные приросты, пик 5-часового окна, число окон.
@@ -246,8 +248,9 @@ export function computeStats(input: StatsInput): UsageStats {
   });
 
   // Модель и режим: время работы по росту процента и по времени завершённых задач.
-  const timeline = buildTimeline({ tasks: input.tasks, samples: input.samples, now });
-  const attributed = attribute(intervals, timeline);
+  const attributed = input.attributeQuota === false
+    ? []
+    : attribute(intervals, buildTimeline({ tasks: input.tasks, samples: input.samples, now }));
   const tasks = taskTime(input.tasks, from, to);
   const keyOf = (m: string, e: string | null, s: string | null) => `${m}\u0000${e ?? ''}\u0000${s ?? ''}`;
   const rows = new Map<string, ModelStatsRow>();

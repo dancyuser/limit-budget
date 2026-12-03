@@ -201,10 +201,10 @@ export class Store {
 
   // --- task_run --------------------------------------------------------------
 
-  startTask(t: { provider: ProviderId; surface?: string | null; start: number; source: TaskSource; model?: string | null; effort?: string | null }): number {
+  startTask(t: { provider: ProviderId; surface?: string | null; start: number; end?: number; source: TaskSource; model?: string | null; effort?: string | null }): number {
     const r = this.db
       .prepare('INSERT INTO task_run (provider, surface, start, "end", source, model, effort) VALUES (?,?,?,?,?,?,?)')
-      .run(t.provider, t.surface ?? null, t.start, null, t.source, t.model ?? null, t.effort ?? null);
+      .run(t.provider, t.surface ?? null, t.start, t.end ?? null, t.source, t.model ?? null, t.effort ?? null);
     return Number(r.lastInsertRowid);
   }
 
@@ -385,8 +385,6 @@ export class Store {
 
   saveSettings(s: AppSettings): void {
     this.db.prepare("INSERT OR REPLACE INTO settings (key, json) VALUES ('app', ?)").run(JSON.stringify(s));
-    const st = this.db.prepare('INSERT OR REPLACE INTO provider_config (provider, enabled, json) VALUES (?,?,?)');
-    for (const [id, cfg] of Object.entries(s.providers)) st.run(id, cfg.enabled ? 1 : 0, JSON.stringify(cfg));
   }
 
   // --- служебные метки (например, «стартовые события уже занесены») -----------
@@ -411,8 +409,10 @@ export class Store {
     this.db.prepare('DELETE FROM event_note WHERE id = ?').run(id);
   }
 
-  listNotes(limit = 200): StoredNote[] {
-    const rows = this.db.prepare('SELECT * FROM event_note ORDER BY ts DESC LIMIT ?').all(limit) as Row[];
+  listNotes(limit = 200, provider?: ProviderId): StoredNote[] {
+    const rows = (provider
+      ? this.db.prepare('SELECT * FROM event_note WHERE provider = ? ORDER BY ts DESC LIMIT ?').all(provider, limit)
+      : this.db.prepare('SELECT * FROM event_note ORDER BY ts DESC LIMIT ?').all(limit)) as Row[];
     return rows.map((r) => ({
       id: num(r.id),
       ts: num(r.ts),
@@ -434,8 +434,10 @@ export class Store {
     return true;
   }
 
-  listAnomalies(limit = 200): StoredAnomaly[] {
-    const rows = this.db.prepare('SELECT * FROM anomaly ORDER BY ts DESC LIMIT ?').all(limit) as Row[];
+  listAnomalies(limit = 200, provider?: ProviderId): StoredAnomaly[] {
+    const rows = (provider
+      ? this.db.prepare('SELECT * FROM anomaly WHERE provider = ? ORDER BY ts DESC LIMIT ?').all(provider, limit)
+      : this.db.prepare('SELECT * FROM anomaly ORDER BY ts DESC LIMIT ?').all(limit)) as Row[];
     return rows.map((r) => ({
       id: num(r.id),
       ts: num(r.ts),

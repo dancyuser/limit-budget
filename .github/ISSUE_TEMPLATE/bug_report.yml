@@ -5,12 +5,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        Не прикладывайте cookie, токены и содержимое `%APPDATA%\LimitBudget`. Отчёт шага 0 перед публикацией просмотрите: в нём есть ваши проценты и тариф.
+        Не прикладывайте токены, полные журналы Codex и содержимое `%APPDATA%\LimitBudget`.
   - type: input
     id: version
     attributes:
       label: Версия
-      description: Установщик или коммит, например 0.2.1
+      description: Версия виджета или коммит
     validations:
       required: true
   - type: dropdown
@@ -37,4 +37,4 @@ body:
     id: extra
     attributes:
       label: Дополнительно
-      description: Прокси (да/нет), версия Windows, строки из «Применить и проверить» в настройках прокси
+      description: Версия Codex CLI и Windows, тип источника снимка и текст ошибки без личных данных

@@ -1,7 +1,7 @@
 import type { ProviderView, ViewState } from '../shared/service.js';
 import type { AppSettings } from '../shared/settings.js';
 import { h } from './dom.js';
-import { hours, pct, signed, until } from './format.js';
+import { dateTime, hours, pct, signed, until } from './format.js';
 import { playSignal } from './sounds.js';
 
 const api = window.api;
@@ -75,17 +75,9 @@ function level(p: ProviderView): Level {
 }
 
 function primary(v: ViewState): ProviderView | undefined {
-  return v.providers.find((p) => p.id === 'claude' && p.enabled) ?? v.providers.find((p) => p.enabled);
+  return v.providers[0];
 }
 
-/** Ошибка про связь с claude.ai: подсказываем настройки прокси. */
-function isNetworkProblem(error: string | null): boolean {
-  return !!error && /прокси|нет связи|не ответил|Cloudflare/i.test(error);
-}
-
-function proxyLink(): HTMLElement {
-  return h('span', { class: 'link', dataset: { testid: 'proxy-link' }, onclick: (e: Event) => (e.stopPropagation(), void api.openDashboard('settings:proxy')) }, 'Настроить прокси');
-}
 
 // --- обновление: кнопка, повтор после сбоя, возвращение сети -----------------------------------
 
@@ -119,6 +111,11 @@ function retryNote(p: ProviderView, now: number): string {
   return `Следующая попытка через ${sec} с. `;
 }
 
+function resetDescription(resetAt: number | null, now: number, stale: boolean): string {
+  if (resetAt === null) return 'дата сброса неизвестна';
+  return stale ? `сброс по снимку ${dateTime(resetAt)}` : `сброс через ${until(resetAt, now)}`;
+}
+
 // --- компактная строка ---------------------------------------------------------------------
 
 function compactRow(v: ViewState | null): HTMLElement {
@@ -131,10 +128,10 @@ function compactRow(v: ViewState | null): HTMLElement {
     line.append('Загрузка…');
   } else if (p.status === 'needs-login') {
     dot.classList.add('bad');
-    line.append(h('span', { class: 'link', onclick: () => void api.openLogin() }, `Войти в ${p.label}…`));
+    line.append('Войдите в аккаунт в Codex');
+    row.append(refreshButton('↻'));
   } else if (!p.tick || !p.budget) {
     line.append(p.status === 'error' ? `${p.label}: ${p.error ?? 'ошибка'}` : 'Ожидание данных…');
-    if (p.status === 'error' && isNetworkProblem(p.error)) line.append(' ', proxyLink());
     if (p.status === 'error') {
       dot.classList.add('bad');
       row.append(refreshButton('↻'));
@@ -145,9 +142,10 @@ function compactRow(v: ViewState | null): HTMLElement {
     const b = p.budget;
     const parts: Array<Node | string> = [];
     if (b.mode === 'vacation') parts.push(h('span', { class: 'muted' }, 'Отпуск'));
-    if (p.tick.u5h !== null) parts.push(h('span', {}, '5ч ', h('b', {}, pct(b.u5hEffective ?? p.tick.u5h))));
-    if (b.available !== null) parts.push(h('span', {}, 'доступно ', h('b', {}, pct(b.available))));
-    parts.push(h('span', {}, 'нед ', h('b', {}, pct(b.usedWeek ?? p.tick.u7d)), b.target !== null ? ` / ${pct(b.target)}` : ''));
+    if (p.tick.u5h !== null) parts.push(h('span', {}, '5ч ', h('b', {}, pct(b.stale ? p.tick.u5h : b.u5hEffective ?? p.tick.u5h))));
+    if (!b.stale && b.available !== null) parts.push(h('span', {}, 'доступно ', h('b', {}, pct(b.available))));
+    parts.push(h('span', {}, 'нед ', h('b', {}, pct(b.stale ? p.tick.u7d : b.usedWeek ?? p.tick.u7d)), !b.stale && b.target !== null ? ` / ${pct(b.target)}` : ''));
+    if (p.tick.source === 'codex-rollout') parts.push(h('span', { class: 'muted' }, 'журнал'));
     if (p.status === 'stale') parts.push(h('span', { class: 'muted' }, 'устарело'));
     parts.forEach((part, i) => {
       if (i) line.append(' · ');
@@ -191,12 +189,12 @@ function providerBlock(v: ViewState, p: ProviderView): HTMLElement {
   const block = h('div', { class: 'prov', dataset: { provider: p.id } });
   const chips: Node[] = [];
   if (p.status === 'stale') chips.push(h('span', { class: 'chip warn' }, 'устарело'));
-  if (p.id === 'chatgpt' && api.isDemo) chips.push(h('span', { class: 'chip' }, 'фикстуры'));
+  if (api.isDemo) chips.push(h('span', { class: 'chip' }, 'фикстуры'));
   if (v.peak.now) chips.push(h('span', { class: 'chip peak' }, `пик ${v.peak.label ?? ''}`));
   block.append(h('div', { class: 'prov-title' }, h('span', { class: 'name' }, p.label), h('span', {}, ...chips)));
 
   if (p.status === 'needs-login') {
-    block.append(h('div', { class: 'notice bad' }, 'Нужен вход. ', h('span', { class: 'link', onclick: () => void api.openLogin() }, 'Войти в аккаунт')));
+    block.append(h('div', { class: 'notice bad' }, 'Войдите в аккаунт в Codex.', refreshButton('↻ Обновить')));
     return block;
   }
   if (!t || !b) {
@@ -207,7 +205,6 @@ function providerBlock(v: ViewState, p: ProviderView): HTMLElement {
         p.error ? `Ошибка: ${p.error}. ${retryNote(p, v.now)}` : 'Ожидание первых данных…',
         p.error ? refreshButton('↻ Обновить') : null,
         ' ',
-        p.error && isNetworkProblem(p.error) ? proxyLink() : null,
       ),
     );
     return block;
@@ -220,52 +217,54 @@ function providerBlock(v: ViewState, p: ProviderView): HTMLElement {
         `Последний опрос не удался: ${p.error}. Показано последнее значение. ${retryNote(p, v.now)}`,
         refreshButton('↻ Обновить'),
         ' ',
-        isNetworkProblem(p.error) ? proxyLink() : null,
       ),
     );
+  }
+  if (!api.isDemo) {
+    const source = t.source === 'codex-account' ? 'Снимок квоты аккаунта' : 'Последний снимок из локального журнала';
+    block.append(h('div', { class: 'small' }, source + ' · ' + dateTime(t.ts)));
   }
   if (b.mode === 'vacation') block.append(h('div', { class: 'small' }, 'Режим «Отпуск»: цели и сигналы выключены. Статистика продолжает копиться с пометкой.'));
 
   if (t.u5h !== null) {
-    const u5 = b.u5hEffective ?? t.u5h;
+    const u5 = b.stale ? t.u5h : b.u5hEffective ?? t.u5h;
     block.append(
       scale({
         label: '5-часовое окно',
         value: pct(u5),
-        reset: t.r5h ? `сброс через ${until(t.r5h, v.now)}` : 'окно не открыто',
+        reset: resetDescription(t.r5h, v.now, b.stale),
         fill: u5,
         fillClass: u5 >= 90 ? 'bad' : u5 >= 70 ? 'warn' : '',
-        avail: b.available !== null ? { from: u5, width: b.available } : undefined,
+        avail: !b.stale && b.available !== null ? { from: u5, width: b.available } : undefined,
       }),
     );
   }
   if (t.u7d !== null) {
     const dev = b.deviation;
-    // Если сброс недели уже прошёл, а свежих данных нет, показываем начало новой недели, а не расход прошлой.
-    const u7 = b.usedWeek ?? t.u7d;
+    const u7 = b.stale ? t.u7d : b.usedWeek ?? t.u7d;
     block.append(
       scale({
         label: 'Неделя',
-        value: b.target !== null ? `${pct(u7, 1)} / цель ${pct(b.target, 1)}${dev !== null ? ` (${signed(dev)})` : ''}` : pct(u7, 1),
-        reset: `сброс через ${until(t.r7d !== null && t.r7d > v.now ? t.r7d : b.week.end, v.now)}`,
+        value: !b.stale && b.target !== null ? `${pct(u7, 1)} / цель ${pct(b.target, 1)}${dev !== null ? ` (${signed(dev)})` : ''}` : pct(u7, 1),
+        reset: resetDescription(t.r7d, v.now, b.stale),
         fill: u7,
         fillClass: b.exceeded ? 'bad' : b.status === 'above' ? 'warn' : '',
-        target: b.target !== null ? { at: b.target, band: settings?.deviationPct ?? 5 } : undefined,
+        target: !b.stale && b.target !== null ? { at: b.target, band: settings?.deviationPct ?? 5 } : undefined,
       }),
     );
   }
 
-  if (b.windowExhaustsEarly) {
+  if (!b.stale && b.windowExhaustsEarly) {
     block.append(h('div', { class: 'notice' }, `5-часовое окно закончится раньше блока: примерно через ${Math.round((b.hoursToExhaust ?? 0) * 60)} мин при текущем темпе.`));
   }
-  if (b.exceeded) {
+  if (!b.stale && b.exceeded) {
     const windowFull = b.u5hEffective !== null && b.u5hEffective >= 100;
     block.append(h('div', { class: 'notice bad' }, windowFull ? '5-часовое окно израсходовано, дождитесь сброса.' : 'Недельный бюджет израсходован. Дальше расход идёт в резерв недели.'));
   }
 
   const facts = h('div', { class: 'facts' });
   const row = (k: string, val: Node | string, cls = '') => facts.append(h('span', { class: 'k' }, k), h('span', { class: `v ${cls}` }, val));
-  if (b.mode !== 'vacation') {
+  if (b.mode !== 'vacation' && !b.stale) {
     if (b.available !== null) {
       const why = b.limitedBy === 'week' ? 'ограничено неделей' : 'ограничено самим окном';
       const when = b.block && !b.block.inBlock ? ` · для блока с ${new Date(b.block.start + 3 * 3_600_000).toISOString().slice(11, 16)}` : '';
@@ -279,26 +278,8 @@ function providerBlock(v: ViewState, p: ProviderView): HTMLElement {
       row('k (неделя на 1% окна)', `${b.k.toFixed(3)} · ${src}${b.capacityWindows ? ` · ёмкость ${b.capacityWindows.toFixed(1)} окон` : ''}`);
     }
   }
-  block.append(facts);
+  if (facts.childElementCount) block.append(facts);
 
-  // Ручная отметка модели и режима (пока способ из шага 0 не выбран); для провайдеров с логами модель берётся из них.
-  if (p.id === 'claude') {
-    const set = (m: HTMLInputElement, e: HTMLInputElement) => void api.setModel(p.id, m.value.trim() || null, e.value.trim() || null);
-    const m = h('input', { list: 'models', placeholder: 'модель', value: p.currentModel?.model ?? '', title: 'Модель в Claude Desktop' });
-    const e = h('input', { list: 'efforts', placeholder: 'режим', value: p.currentModel?.effort ?? '', title: 'Режим рассуждений' });
-    m.addEventListener('change', () => set(m, e));
-    e.addEventListener('change', () => set(m, e));
-    const running = p.openTask;
-    block.append(
-      h(
-        'div',
-        { class: 'model-row' },
-        m,
-        e,
-        h('button', { class: running ? 'danger' : '', title: 'Отметить начало и конец задачи для учёта времени выполнения', onclick: () => void (running ? api.stopTask(p.id) : api.startTask(p.id)) }, running ? '■ Стоп' : '▶ Задача'),
-      ),
-    );
-  }
   return block;
 }
 
@@ -321,11 +302,7 @@ function card(v: ViewState): HTMLElement {
     h('button', { onclick: () => api.widget.hide(), title: 'Скрыть в трей (вернуть — через значок в трее)' }, 'Скрыть'),
   );
   const blocks = v.providers.filter((p) => p.enabled).map((p) => providerBlock(v, p));
-  const datalists = [
-    h('datalist', { id: 'models' }, ...['Opus', 'Sonnet', 'Haiku'].map((x) => h('option', { value: x }))),
-    h('datalist', { id: 'efforts' }, ...['standard', 'extended'].map((x) => h('option', { value: x }))),
-  ];
-  return h('div', { class: 'card' }, head, ...blocks, actions, ...datalists);
+  return h('div', { class: 'card' }, head, ...blocks, actions);
 }
 
 // --- отрисовка -----------------------------------------------------------------------------

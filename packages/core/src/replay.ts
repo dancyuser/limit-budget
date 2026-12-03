@@ -1,7 +1,7 @@
 import { evaluateBudget, type BudgetSettings, type BudgetState } from './budget.js';
 import { DAY, HOUR, MINUTE, median, nextDayStartMs, toZoned, dayStartMs } from './time.js';
 import { weightedHours } from './schedule.js';
-import { estimateK, kSamples, windowDelta, type KEstimate, type KSample } from './ticks.js';
+import { estimateK, kSamples, quotaHistory, windowDelta, type KEstimate, type KSample } from './ticks.js';
 import type { AppMode, Tick } from './types.js';
 
 export interface DaySeriesRow {
@@ -29,9 +29,10 @@ export function dailySeries(ticks: Tick[], tz: string, schedule: BudgetSettings[
   };
   // Дни без роста тоже нужны: они определяют знаменатель для скорости.
   for (let t = dayStartMs(from, tz); t < to; t = nextDayStartMs(t, tz)) ensure(Math.max(t, from));
-  for (let i = 1; i < ticks.length; i++) {
-    const p = ticks[i - 1];
-    const t = ticks[i];
+  const history = quotaHistory(ticks);
+  for (let i = 1; i < history.length; i++) {
+    const p = history[i - 1];
+    const t = history[i];
     if (t.ts < from || t.ts > to) continue;
     const r = ensure(t.ts);
     r.gain5h += windowDelta(p.u5h, t.u5h, p.r5h, t.r5h).delta;
@@ -57,8 +58,9 @@ export function rate5hAt(ticks: Tick[], index: number, lookbackMs = 15 * MINUTE)
   while (j > 0 && cur.ts - ticks[j - 1].ts <= lookbackMs) j--;
   if (j === index) return null;
   let gain = 0;
-  for (let i = j + 1; i <= index; i++) {
-    gain += windowDelta(ticks[i - 1].u5h, ticks[i].u5h, ticks[i - 1].r5h, ticks[i].r5h).delta;
+  const history = quotaHistory(ticks.slice(j, index + 1));
+  for (let i = 1; i < history.length; i++) {
+    gain += windowDelta(history[i - 1].u5h, history[i].u5h, history[i - 1].r5h, history[i].r5h).delta;
   }
   const hours = (cur.ts - ticks[j].ts) / HOUR;
   return hours > 0 ? gain / hours : null;

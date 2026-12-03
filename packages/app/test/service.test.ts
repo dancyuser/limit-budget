@@ -16,7 +16,7 @@ import {
 import { Store } from '../src/shared/db.js';
 import { AuthRequiredError, NetworkError, PollTimeoutError, ShapeError } from '../src/shared/errors.js';
 import { UsageService } from '../src/shared/service.js';
-import { ChatGptProvider, StaticRolloutSource } from '../src/providers/chatgpt.js';
+import { CodexProvider, StaticRolloutSource } from '../src/providers/codex.js';
 import { codexRolloutFixture } from '../src/providers/fixtures.js';
 
 const msk = (date: string, hm: string) => zonedToMs(date, parseHm(hm), 'UTC+3');
@@ -54,14 +54,14 @@ describe('сервис опроса', () => {
   it('пишет снимки раз в опрос, считает интервалы роста и бюджет', async () => {
     const ctx = setup({ start: '2026-11-03' });
     await run(ctx, 120);
-    const ticks = ctx.store.getTicks('claude');
+    const ticks = ctx.store.getTicks('chatgpt');
     expect(ticks).toHaveLength(120);
     const view = ctx.service.getViewState().providers[0];
     expect(view.status).toBe('ok');
     expect(view.tick?.u7d).toBeGreaterThan(0);
     expect(view.budget?.available).not.toBeNull();
     expect(view.budget?.target).not.toBeNull();
-    const intervals = ctx.store.getIntervals('claude', 0, ctx.clock.now);
+    const intervals = ctx.store.getIntervals('chatgpt', 0, ctx.clock.now);
     expect(intervals.length).toBeGreaterThan(0);
     // сумма приростов интервалов совпадает с общим приростом на отрезке
     const total5 = intervals.reduce((s, i) => s + i.d5h, 0);
@@ -107,10 +107,10 @@ describe('сервис опроса', () => {
       { window: '7d', bucket: 'all', usedPct: 80, resetsAt: new Date(msk('2026-11-09', '10:00')) },
     ]);
     const provider: UsageProvider = {
-      id: 'claude',
+      id: 'chatgpt',
       capabilities: inner.capabilities,
       poll: async () => {
-        if (fail) throw new Error('claude.ai ответил 500');
+        if (fail) throw new Error('Codex App Server ответил 500');
         return inner.poll();
       },
     };
@@ -132,28 +132,25 @@ describe('сервис опроса', () => {
     expect(events.length).toBe(before);
   });
 
-  it('зависший источник не блокирует опрос: через таймаут он помечается ошибкой, остальные работают', async () => {
+  it('зависший источник помечается ошибкой по таймауту', async () => {
     const clock = { now: msk('2026-11-03', '10:00') };
     const hung: UsageProvider = {
-      id: 'claude',
+      id: 'chatgpt',
       capabilities: { windows: ['5h', '7d'], surfaces: ['chat'], modelBreakdown: false, effort: false },
       poll: () => new Promise(() => {}),
     };
-    const ok = new FakeProvider(() => [{ window: '7d', bucket: 'all', usedPct: 5, resetsAt: new Date(msk('2026-11-09', '10:00')) }], { id: 'chatgpt' });
     const store = new Store(':memory:');
     cleanup.push(() => store.close());
-    const service = new UsageService({ store, providers: [hung, ok], clock: () => clock.now, pollTimeoutMs: 40 });
-    service.updateSettings({ providers: { chatgpt: { enabled: true } } });
+    const service = new UsageService({ store, providers: [hung], clock: () => clock.now, pollTimeoutMs: 40 });
     await service.pollOnce();
     const views = service.getViewState().providers;
-    expect(views.find((p) => p.id === 'claude')?.error).toMatch(/не ответил/);
-    expect(views.find((p) => p.id === 'chatgpt')?.tick?.u7d).toBe(5);
+    expect(views.find((p) => p.id === 'chatgpt')?.error).toMatch(/не ответил/);
   });
 
   it('потеря входа помечается как «нужен вход»', async () => {
     const clock = { now: msk('2026-11-03', '10:00') };
     const provider: UsageProvider = {
-      id: 'claude',
+      id: 'chatgpt',
       capabilities: { windows: ['5h', '7d'], surfaces: ['chat'], modelBreakdown: false, effort: false },
       poll: async () => {
         throw new AuthRequiredError();
@@ -185,18 +182,18 @@ describe('сервис опроса', () => {
     expect(service.getViewState().providers[0].tick).not.toBeNull();
   }, 30_000);
 
-  it('ручная отметка модели и задача попадают в статистику по моделям', async () => {
+  it('время задачи попадает в сводку без приписывания процента аккаунта', async () => {
     const ctx = setup({ start: '2026-11-03' });
-    ctx.service.setModel('claude', 'opus', 'extended');
-    ctx.service.startTask('claude');
+    ctx.service.setModel('chatgpt', 'gpt-astra', 'extended');
+    ctx.service.startTask('chatgpt');
     await run(ctx, 90);
-    ctx.service.stopTask('claude');
-    const stats = ctx.service.getStats('claude', 'day', 'calendar');
-    const opus = stats.models.find((m) => m.model === 'opus' && m.effort === 'extended');
-    expect(opus).toBeDefined();
-    expect(opus!.taskMinutes).toBeCloseTo(90, 0);
-    expect(opus!.d7d).toBeGreaterThan(0);
-    expect(stats.models.reduce((s, m) => s + m.d7d, 0)).toBeCloseTo(stats.totals.gain7d, 6);
+    ctx.service.stopTask('chatgpt');
+    const stats = ctx.service.getStats('chatgpt', 'day', 'calendar');
+    const astra = stats.models.find((m) => m.model === 'gpt-astra' && m.effort === 'extended');
+    expect(astra).toBeDefined();
+    expect(astra!.taskMinutes).toBeCloseTo(90, 0);
+    expect(astra!.d7d).toBe(0);
+    expect(stats.totals.gain7d).toBeGreaterThan(0);
   }, 60_000);
 });
 
@@ -211,7 +208,7 @@ describe('повторы после сбоя связи и обновление 
       { window: '7d', bucket: 'all', usedPct: 20, resetsAt: new Date(msk('2026-11-09', '10:00')) },
     ]);
     const provider: UsageProvider = {
-      id: 'claude',
+      id: 'chatgpt',
       capabilities: inner.capabilities,
       poll: async () => {
         calls.push(Date.now());
@@ -232,7 +229,7 @@ describe('повторы после сбоя связи и обновление 
   }
 
   it('нет связи: повторы через 5, 10, 20 и 30 секунд, потом обычный интервал', async () => {
-    const ctx = scripted(() => new NetworkError('Нет связи с claude.ai'));
+    const ctx = scripted(() => new NetworkError('Нет связи с Codex App Server'));
     ctx.service.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(ctx.calls).toHaveLength(1);
@@ -247,7 +244,7 @@ describe('повторы после сбоя связи и обновление 
   });
 
   it('связь вернулась: ошибка уходит, интервал снова обычный', async () => {
-    const ctx = scripted((n) => (n <= 2 ? new NetworkError('Нет связи с claude.ai') : null));
+    const ctx = scripted((n) => (n <= 2 ? new NetworkError('Нет связи с Codex App Server') : null));
     ctx.service.start();
     await vi.advanceTimersByTimeAsync(5000 + 10_000);
     expect(ctx.calls).toHaveLength(3);
@@ -313,28 +310,55 @@ describe('повторы после сбоя связи и обновление 
   });
 });
 
-describe('задел под Codex: провайдер chatgpt на фикстурах', () => {
-  it('включение флагом показывает карточку с данными из фикстур, не меняя базу и ядро', async () => {
+describe('Codex на фикстурах', () => {
+  it('сохраняет показания аккаунта при устаревшем fallback и возобновляет историю при восстановлении', async () => {
+    let now = msk('2026-11-03', '12:00');
+    let account: number | null = 30;
+    const reset = new Date(now + 24 * 60 * MINUTE);
+    const rollouts = new StaticRolloutSource(() => codexRolloutFixture(now));
+    const codex = new CodexProvider(rollouts, {
+      now: () => now,
+      account: { read: async () => {
+        if (account === null) throw new NetworkError('offline');
+        return [{ window: '7d', bucket: 'all', usedPct: account, resetsAt: reset }];
+      } },
+    });
+    const store = new Store(':memory:');
+    cleanup.push(() => store.close());
+    const service = new UsageService({ store, providers: [codex], clock: () => now });
+    await service.pollOnce();
+    now += MINUTE;
+    account = null;
+    await service.pollOnce();
+    expect(store.getTicks('chatgpt')).toHaveLength(1);
+    expect(service.getViewState().providers[0]).toMatchObject({
+      tick: { u7d: 30, source: 'codex-account' }, budget: { stale: true },
+    });
+    now += MINUTE;
+    account = 35;
+    await service.pollOnce();
+    expect(store.getTicks('chatgpt').map((t) => t.u7d)).toEqual([30, 35]);
+    expect(service.getStats('chatgpt', 'day', 'rolling').totals.gain7d).toBe(5);
+  });
+
+  it('провайдер показывает карточку и сохраняет локальные задачи', async () => {
     const clock = { now: msk('2026-11-03', '12:00') };
     const store = new Store(':memory:');
     cleanup.push(() => store.close());
-    const claude = new FakeProvider(() => []);
-    const codex = new ChatGptProvider(new StaticRolloutSource(() => codexRolloutFixture(clock.now)), { source: 'codex-fixture', now: () => clock.now });
-    const service = new UsageService({ store, providers: [claude, codex], clock: () => clock.now });
-    expect(service.getViewState().providers.find((p) => p.id === 'chatgpt')?.status).toBe('disabled');
-    service.updateSettings({ providers: { chatgpt: { enabled: true } } });
+    const codex = new CodexProvider(new StaticRolloutSource(() => codexRolloutFixture(clock.now)), { source: 'codex-fixture', now: () => clock.now });
+    const service = new UsageService({ store, providers: [codex], clock: () => clock.now });
     await service.pollOnce();
     const view = service.getViewState().providers.find((p) => p.id === 'chatgpt')!;
     expect(view.status).toBe('ok');
     expect(view.tick).toMatchObject({ u5h: 31, u7d: 29 });
     expect(view.budget?.available).not.toBeNull();
-    expect(view.capabilities.surfaces).toEqual(['codex_local', 'codex_cloud']);
+    expect(view.capabilities.surfaces).toEqual(['codex_local']);
     // задачи из rollout сохранены с моделью и режимом
     const tasks = store.getTasks('chatgpt', 0, clock.now + MINUTE);
     expect(tasks.length).toBe(2);
     expect(tasks.map((t) => t.effort)).toEqual(['medium', 'high']);
     expect(tasks[0].source).toBe('rollout');
-    // снимок записан в те же таблицы, что и у Claude
+    // источник записан в историю
     expect(store.getSnapshots('chatgpt')[0].source).toBe('codex-fixture');
   });
 });

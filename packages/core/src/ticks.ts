@@ -6,22 +6,18 @@ import type { GrowthInterval, Snapshot, Tick } from './types.js';
 export function groupTicks(snapshots: Snapshot[]): Tick[] {
   const byTs = new Map<number, Tick>();
   for (const s of snapshots) {
+    if (s.bucket !== 'all') continue;
     let t = byTs.get(s.ts);
     if (!t) {
-      t = { ts: s.ts, u5h: null, r5h: null, u7d: null, r7d: null };
+      t = { ts: s.ts, u5h: null, r5h: null, u7d: null, r7d: null, source: s.source };
       byTs.set(s.ts, t);
     }
-    if (s.bucket === 'all') {
-      if (s.window === '5h') {
-        t.u5h = s.usedPct;
-        t.r5h = s.resetsAt;
-      } else {
-        t.u7d = s.usedPct;
-        t.r7d = s.resetsAt;
-      }
-    } else if (s.window === '7d') {
-      if (s.bucket === 'sonnet') t.sonnet7d = s.usedPct;
-      if (s.bucket === 'opus') t.opus7d = s.usedPct;
+    if (s.window === '5h') {
+      t.u5h = s.usedPct;
+      t.r5h = s.resetsAt;
+    } else {
+      t.u7d = s.usedPct;
+      t.r7d = s.resetsAt;
     }
   }
   return [...byTs.values()].sort((a, b) => a.ts - b.ts);
@@ -40,8 +36,25 @@ export function windowDelta(
   if (prevU === null) return { delta: 0, reset: false };
   const jumped = prevR !== null && curR !== null && curR - prevR > RESET_JUMP;
   const dropped = curU < prevU;
+  // Запоздалый или пересчитанный ответ в том же окне не создаёт новый расход.
+  if (!jumped && dropped && prevR !== null && curR !== null) return { delta: 0, reset: false };
   if (jumped || dropped) return { delta: curU, reset: true };
   return { delta: curU - prevU, reset: false };
+}
+
+/** Для расчёта расхода удерживает максимум при запоздалом меньшем показании того же окна. */
+export function quotaHighWater(previous: Tick | null, current: Tick): Tick {
+  const maximum = (prior: number | null, next: number | null, earlierReset: number | null, nextReset: number | null) =>
+    prior !== null && next !== null && earlierReset !== null && earlierReset === nextReset ? Math.max(prior, next) : next;
+  if (!previous) return current;
+  const u5h = maximum(previous.u5h, current.u5h, previous.r5h, current.r5h);
+  const u7d = maximum(previous.u7d, current.u7d, previous.r7d, current.r7d);
+  return u5h === current.u5h && u7d === current.u7d ? current : { ...current, u5h, u7d };
+}
+
+export function quotaHistory(ticks: Tick[]): Tick[] {
+  let previous: Tick | null = null;
+  return ticks.map((current) => (previous = quotaHighWater(previous, current)));
 }
 
 export interface GrowthOptions {
@@ -53,13 +66,14 @@ export interface GrowthOptions {
 
 /** Интервалы работы по росту процента: подряд идущие снимки с ростом склеиваются, если пауза короткая. */
 export function growthIntervals(ticks: Tick[], opts: GrowthOptions = {}): GrowthInterval[] {
+  const history = quotaHistory(ticks);
   const pauseMs = opts.pauseMs ?? 3 * MINUTE;
   const maxEventMs = opts.maxEventMs ?? 2 * MINUTE;
   const out: GrowthInterval[] = [];
   let cur: GrowthInterval | null = null;
-  for (let i = 1; i < ticks.length; i++) {
-    const p = ticks[i - 1];
-    const t = ticks[i];
+  for (let i = 1; i < history.length; i++) {
+    const p = history[i - 1];
+    const t = history[i];
     const d5 = windowDelta(p.u5h, t.u5h, p.r5h, t.r5h).delta;
     const d7 = windowDelta(p.u7d, t.u7d, p.r7d, t.r7d).delta;
     if (d5 <= 0 && d7 <= 0) continue;
@@ -99,6 +113,7 @@ export interface KOptions {
  * Пара, которая захватила начало или конец пикового режима, отбрасывается.
  */
 export function kSamples(ticks: Tick[], peak: PeakProfile, opts: KOptions = {}): KSample[] {
+  const history = quotaHistory(ticks);
   const minD5h = opts.minD5h ?? 2;
   const minD7d = opts.minD7d ?? 1;
   const maxGap = opts.maxGapMs ?? 15 * MINUTE;
@@ -106,13 +121,13 @@ export function kSamples(ticks: Tick[], peak: PeakProfile, opts: KOptions = {}):
   let anchorTs: number | null = null;
   let acc5 = 0;
   let acc7 = 0;
-  for (let i = 0; i < ticks.length; i++) {
-    const t = ticks[i];
+  for (let i = 0; i < history.length; i++) {
+    const t = history[i];
     if (t.u5h === null || t.u7d === null) {
       anchorTs = null;
       continue;
     }
-    const p = ticks[i - 1];
+    const p = history[i - 1];
     if (anchorTs === null || !p || t.ts - p.ts > maxGap || p.u5h === null || p.u7d === null) {
       anchorTs = t.ts;
       acc5 = 0;

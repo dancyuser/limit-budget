@@ -107,14 +107,14 @@ describe('время работы и проценты по модели и ре�
 
   it('сумма по моделям равна общему приросту', () => {
     const samples: ModelSample[] = ['2026-11-16', '2026-11-17', '2026-11-18'].flatMap((d) => [
-      { ts: msk(d, '10:30'), provider: 'claude' as const, surface: 'chat', model: 'opus', effort: 'extended', source: 'manual' },
-      { ts: msk(d, '11:03'), provider: 'claude' as const, surface: 'chat', model: 'sonnet', effort: null, source: 'manual' },
-      { ts: msk(d, '12:00'), provider: 'claude' as const, surface: 'chat', model: 'opus', effort: null, source: 'manual' },
+      { ts: msk(d, '10:30'), provider: 'chatgpt' as const, surface: 'chat', model: 'gpt-astra', effort: 'extended', source: 'manual' },
+      { ts: msk(d, '11:03'), provider: 'chatgpt' as const, surface: 'chat', model: 'gpt-sol', effort: null, source: 'manual' },
+      { ts: msk(d, '12:00'), provider: 'chatgpt' as const, surface: 'chat', model: 'gpt-astra', effort: null, source: 'manual' },
     ]);
     const s = stats('week', 'calendar', { samples });
     expect(s.models.reduce((a, r) => a + r.d7d, 0)).toBeCloseTo(s.totals.gain7d, 6);
     expect(s.models.reduce((a, r) => a + r.d5h, 0)).toBeCloseTo(s.totals.gain5h, 6);
-    const ext = s.models.find((r) => r.model === 'opus' && r.effort === 'extended')!;
+    const ext = s.models.find((r) => r.model === 'gpt-astra' && r.effort === 'extended')!;
     expect(ext.d5h).toBeGreaterThan(0);
     expect(ext.pct7dPerHour).not.toBeNull();
   });

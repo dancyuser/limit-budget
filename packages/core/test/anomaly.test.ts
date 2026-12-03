@@ -25,7 +25,7 @@ const simOpts = (over: Partial<SimOptions> = {}): SimOptions => ({
 
 const history = (over: Partial<SimOptions> = {}): Tick[] => new UsageSimulator(simOpts(over)).advance(END);
 const detect = (ticks: Tick[], now = END) =>
-  detectAnomalies({ provider: 'claude', ticks: ticks.filter((t) => t.ts <= now), settings: S, now });
+  detectAnomalies({ provider: 'chatgpt', ticks: ticks.filter((t) => t.ts <= now), settings: S, now });
 
 describe('детектор изменений лимитов', () => {
   it('на спокойных неделях нет ложных тревог', () => {

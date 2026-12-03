@@ -24,13 +24,12 @@ await Promise.all([
     entryPoints: {
       widget: join(root, 'src/renderer/widget.ts'),
       dashboard: join(root, 'src/renderer/dashboard.ts'),
-      login: join(root, 'src/renderer/login.ts'),
     },
     outdir: join(dist, 'renderer'),
   }),
 ]);
 
-for (const f of ['widget.html', 'dashboard.html', 'login.html', 'styles.css']) {
+for (const f of ['widget.html', 'dashboard.html', 'styles.css']) {
   cpSync(join(root, 'src/renderer', f), join(dist, 'renderer', f));
 }
 console.log('сборка готова:', dist);

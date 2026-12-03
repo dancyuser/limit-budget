@@ -6,12 +6,11 @@ import {
   type PeriodMode,
   type ProviderId,
   type Schedule,
+  type TaskRecord,
   type SignalKind,
   type UsageStats,
 } from '@limit-budget/core';
 import type { StoredAnomaly, StoredNote } from '../shared/db.js';
-import type { ProxyInfo } from '../shared/ipc.js';
-import { formToProxy, proxyToForm, type ProxyFormMode, type ProxyScheme } from '../shared/proxy.js';
 import type { ViewState } from '../shared/service.js';
 import type { AppSettings, SoundId } from '../shared/settings.js';
 import { barChart, heatColor } from './charts.js';
@@ -24,18 +23,15 @@ const root = document.getElementById('root')!;
 type Tab = 'overview' | 'models' | 'heatmap' | 'journal' | 'settings';
 const TABS: Array<[Tab, string]> = [
   ['overview', 'Обзор'],
-  ['models', 'Модели и режимы'],
+  ['models', 'Локальные задачи'],
   ['heatmap', 'Карта «час × день»'],
   ['journal', 'Журнал'],
   ['settings', 'Настройки'],
 ];
 
-const hashParts = location.hash.slice(1).split(':');
 const ui = {
-  /** Куда прокрутить после открытия вкладки (например, к панели прокси). */
-  focus: hashParts[1] ?? '',
-  tab: (hashParts[0] as Tab) || ('overview' as Tab),
-  provider: 'claude' as ProviderId,
+  tab: (location.hash.slice(1) as Tab) || ('overview' as Tab),
+  provider: 'chatgpt' as ProviderId,
   kind: 'week' as PeriodKind,
   mode: 'rolling' as PeriodMode,
   heat: 'pct7dPerHour' as 'pct7dPerHour' | 'pct5hPerHour' | 'minutes',
@@ -46,9 +42,9 @@ let view: ViewState | null = null;
 let settings: AppSettings;
 let schedule: Schedule;
 let stats: UsageStats | null = null;
+let localTasks: TaskRecord[] = [];
 let notes: StoredNote[] = [];
 let anomalies: StoredAnomaly[] = [];
-let proxyInfo: ProxyInfo | null = null;
 
 const main = h('main');
 const header = h('header');
@@ -65,17 +61,9 @@ function seg<T extends string>(items: Array<[T, string]>, value: T, onPick: (v: 
 function renderHeader(): void {
   clear(header);
   header.append(
-    h('h1', {}, 'Лимиты Claude / Codex'),
+    h('h1', {}, 'Лимиты Codex'),
     h('div', { class: 'tabs' }, ...TABS.map(([t, label]) => h('button', { class: t === ui.tab ? 'active' : '', dataset: { tab: t }, onclick: () => go(t) }, label))),
     h('span', { class: 'spacer' }),
-    seg(
-      view?.providers.filter((p) => p.enabled).map((p) => [p.id, p.label] as [ProviderId, string]) ?? [['claude', 'Claude']],
-      ui.provider,
-      (p) => {
-        ui.provider = p;
-        void refresh();
-      },
-    ),
     seg(
       [
         ['work', 'Работа'],
@@ -96,7 +84,7 @@ function go(t: Tab): void {
 async function refresh(): Promise<void> {
   [view, settings, schedule] = await Promise.all([api.getState(), api.getSettings(), api.getSchedule()]);
   stats = await api.getStats(ui.provider, ui.kind, ui.mode);
-  [notes, anomalies, proxyInfo] = await Promise.all([api.listNotes(), api.listAnomalies(), api.getProxy()]);
+  [notes, anomalies, localTasks] = await Promise.all([api.listNotes(), api.listAnomalies(), api.getTasks(stats.from, stats.to)]);
   await render();
 }
 
@@ -107,13 +95,7 @@ async function render(): Promise<void> {
   if (ui.tab === 'models') main.append(...models());
   if (ui.tab === 'heatmap') main.append(...heatmap());
   if (ui.tab === 'journal') main.append(...journal());
-  if (ui.tab === 'settings') {
-    main.append(...settingsTab());
-    if (ui.focus === 'proxy') {
-      main.querySelector('[data-testid=proxy-panel]')?.scrollIntoView({ block: 'start' });
-      ui.focus = '';
-    }
-  }
+  if (ui.tab === 'settings') main.append(...settingsTab());
 }
 
 // --- Обзор ---------------------------------------------------------------------------------
@@ -159,7 +141,7 @@ function overview(): Node[] {
     h('span', { class: 'spacer' }),
     h('button', { onclick: () => void api.exportData(ui.provider, 'snapshots', 'csv', ui.kind, ui.mode) }, 'Снимки CSV'),
     h('button', { onclick: () => void api.exportData(ui.provider, 'days', 'csv', ui.kind, ui.mode) }, 'Дни CSV'),
-    h('button', { onclick: () => void api.exportData(ui.provider, 'models', 'json', ui.kind, ui.mode) }, 'Модели JSON'),
+    h('button', { onclick: () => void api.exportData(ui.provider, 'models', 'json', ui.kind, ui.mode) }, 'Активность JSON'),
   );
   const t = s.timeLeft;
   const kpis = h(
@@ -242,6 +224,11 @@ function overview(): Node[] {
 function models(): Node[] {
   if (!stats) return [h('div', { class: 'empty' }, 'Загрузка…')];
   const rows = stats.models;
+  const surfaces: Record<string, string> = {
+    codex_desktop: 'ChatGPT Desktop',
+    codex_cli: 'Codex CLI',
+    codex_local: 'Codex · клиент неизвестен',
+  };
   const toolbar = h(
     'div',
     { class: 'toolbar' },
@@ -269,7 +256,7 @@ function models(): Node[] {
     ? h(
         'table',
         {},
-        h('thead', {}, h('tr', {}, ...['Модель', 'Режим', 'Работа по росту %', 'Время задач', 'Δ 5ч', 'Δ нед.', '5ч на час', 'нед. на час'].map((x, i) => h('th', { class: i > 1 ? 'num' : '' }, x)))),
+        h('thead', {}, h('tr', {}, ...['Клиент', 'Модель', 'Режим', 'Задач', 'Время задач'].map((x, i) => h('th', { class: i > 2 ? 'num' : '' }, x)))),
         h(
           'tbody',
           {},
@@ -277,14 +264,11 @@ function models(): Node[] {
             h(
               'tr',
               {},
-              h('td', {}, r.model === 'unknown' ? 'не определена' : r.model, r.estimated ? h('span', { class: 'est' }, ' оценка') : null),
+              h('td', {}, surfaces[r.surface ?? ''] ?? '—'),
+              h('td', {}, r.model === 'unknown' ? 'не определена' : r.model),
               h('td', {}, r.effort ?? '—'),
-              h('td', { class: 'num' }, hours(r.growthMinutes / 60)),
-              h('td', { class: 'num' }, r.taskMinutes > 0 ? `${hours(r.taskMinutes / 60)} (${r.taskCount})` : '—'),
-              h('td', { class: 'num' }, r.d5h.toFixed(1)),
-              h('td', { class: 'num' }, r.d7d.toFixed(2)),
-              h('td', { class: 'num' }, r.pct5hPerHour === null ? '—' : r.pct5hPerHour.toFixed(1)),
-              h('td', { class: 'num' }, r.pct7dPerHour === null ? '—' : r.pct7dPerHour.toFixed(2)),
+              h('td', { class: 'num' }, String(r.taskCount)),
+              h('td', { class: 'num' }, hours(r.taskMinutes / 60)),
             ),
           ),
         ),
@@ -295,10 +279,23 @@ function models(): Node[] {
     h(
       'div',
       { class: 'panel' },
-      h('h2', {}, 'Время работы и съеденные проценты'),
-      h('p', { class: 'hint' }, 'Время работы считается двумя способами рядом: по росту процента и по времени выполнения завершённых задач. Проценты на час берут время задач, если оно известно, иначе интервалы роста. Строки «не определена» помечены как оценка: модель не была отмечена.'),
+      h('h2', {}, 'Завершённые задачи на этом устройстве'),
+      h('p', { class: 'hint' }, 'Источник — недавние локальные журналы Codex. Размер списания в процентах доступен на уровне аккаунта.'),
       table,
     ),
+    ...(localTasks.length ? [h('div', { class: 'panel' },
+      h('div', { class: 'row-inline' },
+        h('h2', {}, 'Последние задачи'),
+        h('button', { onclick: () => void api.exportData(ui.provider, 'tasks', 'csv', ui.kind, ui.mode) }, 'Экспорт задач CSV')),
+      h('table', {},
+        h('thead', {}, h('tr', {}, ...['Начало', 'Конец', 'Клиент', 'Модель', 'Режим'].map((label) => h('th', {}, label)))),
+        h('tbody', {}, ...localTasks.slice(-30).reverse().map((t) => h('tr', {},
+          h('td', {}, dateTime(t.start)),
+          h('td', {}, t.end === null ? '—' : dateTime(t.end)),
+          h('td', {}, surfaces[t.surface ?? ''] ?? '—'),
+          h('td', {}, t.model ?? '—'),
+          h('td', {}, t.effort ?? '—'))))),
+    )] : []),
   ];
 }
 
@@ -380,7 +377,7 @@ function journal(): Node[] {
         ? h(
             'div',
             {},
-            ...anomalies.map((a) => h('div', { class: 'note-item' }, h('span', { class: 'when' }, dateTime(a.ts)), h('span', {}, `${a.provider} · ${a.window} · ${a.kind} · ×${a.ratio.toFixed(2)} — ${a.note ?? ''}`))),
+            ...anomalies.map((a) => h('div', { class: 'note-item' }, h('span', { class: 'when' }, dateTime(a.ts)), h('span', {}, `${a.window} · ${a.kind} · ×${a.ratio.toFixed(2)} — ${a.note ?? ''}`))),
           )
         : h('div', { class: 'empty' }, 'Пока не обнаружено.'),
     ),
@@ -432,27 +429,6 @@ function settingsTab(): Node[] {
   const poll = num(s.pollIntervalSec, '5', '15');
   const pause = num(s.pauseThresholdMin, '1', '1');
   const retention = num(s.rawRetentionDays, '10', '7');
-  // Прокси: режим, тип, адрес и порт. Порт подсказывается списком распространённых (v2rayN, Clash и т. п.).
-  const pf = proxyToForm(s.proxy);
-  const SCHEME_LABELS: Record<ProxyScheme, string> = { socks5: 'SOCKS5', http: 'HTTP', socks4: 'SOCKS4', https: 'HTTPS' };
-  const proxyMode = h(
-    'select',
-    { dataset: { testid: 'proxy-mode' } },
-    h('option', { value: 'custom', selected: pf.mode === 'custom' }, 'Свой прокси (указать порт)'),
-    h('option', { value: 'system', selected: pf.mode === 'system' }, 'Системный (как в Windows)'),
-    h('option', { value: 'direct', selected: pf.mode === 'direct' }, 'Без прокси'),
-  );
-  const proxyScheme = h('select', { dataset: { testid: 'proxy-scheme' } }, ...(Object.keys(SCHEME_LABELS) as ProxyScheme[]).map((x) => h('option', { value: x, selected: pf.scheme === x }, SCHEME_LABELS[x])));
-  const proxyHost = h('input', { value: pf.host, style: 'width:140px', placeholder: '127.0.0.1', dataset: { testid: 'proxy-host' } });
-  const proxyPort = h('input', { value: pf.port, list: 'proxy-ports', style: 'width:90px', placeholder: '10808', inputMode: 'numeric', dataset: { testid: 'proxy-port' } });
-  const proxyPorts = h('datalist', { id: 'proxy-ports' }, ...['10808', '10809', '7890', '7891', '1080', '8080'].map((v) => h('option', { value: v })));
-  const syncProxyForm = () => {
-    for (const el of [proxyScheme, proxyHost, proxyPort]) el.disabled = proxyMode.value !== 'custom';
-  };
-  proxyMode.addEventListener('change', syncProxyForm);
-  syncProxyForm();
-  const readProxyForm = (): string | null =>
-    formToProxy({ mode: proxyMode.value as ProxyFormMode, scheme: proxyScheme.value as ProxyScheme, host: proxyHost.value, port: proxyPort.value });
   const check = (v: boolean) => h('input', { type: 'checkbox', checked: v });
   const peakOn = check(s.peak.enabled);
   const peakStart = h('input', { type: 'time', value: s.peak.start });
@@ -460,24 +436,6 @@ function settingsTab(): Node[] {
   const tz = h('input', { value: sched.tz, style: 'width:120px' });
   const notif = check(s.notifications);
   const autostart = check(s.startWithWindows);
-  const fallback = check(s.desktopSessionFallback);
-  const desktopResult = h('div', { class: 'small', style: 'margin-top:4px;white-space:pre-wrap' });
-  const tryDesktopNow = h('button', {
-    onclick: async (e: Event) => {
-      const b = e.target as HTMLButtonElement;
-      b.disabled = true;
-      desktopResult.textContent = 'Проверяю…';
-      try {
-        const r = await api.login.tryDesktop();
-        desktopResult.className = r.ok ? 'notice small' : 'notice bad small';
-        desktopResult.textContent = r.message;
-      } finally {
-        b.disabled = false;
-      }
-    },
-  }, 'Попробовать сейчас');
-  const claudeOn = check(s.providers.claude.enabled);
-  const gptOn = check(s.providers.chatgpt.enabled);
   const volume = h('input', { type: 'range', min: '0', max: '1', step: '0.05', value: String(s.sounds.volume) });
   const muted = check(s.sounds.muted);
   const remind = num(s.signals.reminderMinutes, '5', '0');
@@ -542,37 +500,6 @@ function settingsTab(): Node[] {
   });
 
   // Прокси: что используется сейчас, перекрытие ключом запуска и проверка связи.
-  const proxyState = h('div', { class: 'small', style: 'margin-top:8px;white-space:pre-wrap', dataset: { testid: 'proxy-state' } });
-  const showProxy = (info: ProxyInfo | null, extra = '') => {
-    const src = info && { launch: 'ключ запуска --proxy', env: 'переменная LIMIT_BUDGET_PROXY', settings: 'настройки' }[info.source];
-    proxyState.textContent =
-      (info ? `Сейчас используется: ${info.display} (${src}); Chromium выбирает для claude.ai: ${info.resolved}` : '') +
-      (info?.overridesSettings ? '\nЗначение из поля сохранится, но пока работает ' + (info.source === 'launch' ? 'ключ запуска' : 'переменная окружения') + '.' : '') +
-      (extra ? `\n${extra}` : '');
-  };
-  showProxy(proxyInfo);
-  // После удачной проверки связи сразу предлагаем войти: обычно прокси задают именно ради входа.
-  const loginAfter = h('button', { style: 'display:none;margin-top:8px', dataset: { testid: 'proxy-login' }, onclick: () => void api.openLogin() }, 'Войти в Claude…');
-  const applyProxyAndTest = async (e: Event) => {
-    const b = e.target as HTMLButtonElement;
-    b.disabled = true;
-    try {
-      settings = await api.updateSettings({ proxy: readProxyForm() });
-      proxyInfo = await api.getProxy();
-      showProxy(proxyInfo, 'Проверяю связь с claude.ai…');
-      const r = await api.testProxy();
-      const google = r.google ? (r.google.reachable ? `Google (вход): отвечает, HTTP ${r.google.status}, ${r.google.ms} мс` : `Google (вход): недоступен — ${r.google.error}`) : '';
-      const windows = r.windows?.length ? `\nОткрытые окна: ${r.windows.map((w) => `${w.kind} ${w.host} → ${w.proxy}`).join('; ')}` : '';
-      showProxy(proxyInfo, (r.reachable ? `Связь есть: HTTP ${r.status}, ${r.ms} мс${r.country ? `, страна выхода ${r.country}` : ''}` : `Связи нет: ${r.error}`) + (google ? `\n${google}` : '') + windows);
-      loginAfter.style.display = r.reachable ? '' : 'none';
-    } catch (err) {
-      // Ошибка проверки адреса приходит из главного процесса; прежняя рабочая настройка не тронута.
-      showProxy(proxyInfo, `Не применено: ${(err as Error).message.replace(/^Error invoking remote method '[^']+': (\w+Error: )?/, '')}`);
-    } finally {
-      b.disabled = false;
-    }
-  };
-
   const save = h('button', { class: 'primary', dataset: { testid: 'save' } }, 'Сохранить настройки');
   const status = h('span', { class: 'small' });
   const doSave = async () => {
@@ -594,9 +521,6 @@ function settingsTab(): Node[] {
       peak: { enabled: peakOn.checked, start: peakStart.value, end: peakEnd.value },
       notifications: notif.checked,
       startWithWindows: autostart.checked,
-      desktopSessionFallback: fallback.checked,
-      proxy: readProxyForm(),
-      providers: { claude: { enabled: claudeOn.checked }, chatgpt: { enabled: gptOn.checked } },
       sounds: { volume: Number(volume.value), muted: muted.checked, perKind },
       signals: { enabled, reminderMinutes: Number(remind.value), rearmMinutes: Number(rearm.value) },
       widget: { opacity: Number(opacity.value), clickThrough: clickThrough.checked },
@@ -611,7 +535,6 @@ function settingsTab(): Node[] {
   save.addEventListener('click', () => {
     status.textContent = '';
     doSave().catch((err) => {
-      // Например, неверный адрес прокси: настройки не сохранены, причина показана рядом с кнопкой.
       status.textContent = `Не сохранено: ${(err as Error).message.replace(/^Error invoking remote method '[^']+': (\w+Error: )?/, '')}`;
     });
   });
@@ -636,38 +559,17 @@ function settingsTab(): Node[] {
       h('table', {}, h('thead', {}, h('tr', {}, h('th', {}), h('th', {}, 'Событие'), h('th', {}, 'Звук'), h('th', {}, 'Файл'))), h('tbody', {}, ...sigRows.map((r) => r.row))),
       h('div', { class: 'form-grid', style: 'margin-top:10px' },
         ...f('Громкость', volume), ...f('Без звука', muted), ...f('Напоминание, мин (0 — нет)', remind), ...f('Повторное взведение, мин', rearm), ...f('Системные уведомления Windows', notif))),
-    h('div', { class: 'panel' }, h('h2', {}, 'Провайдеры и вход'), h('div', { class: 'form-grid' },
-      ...f(
-        'Claude',
-        claudeOn,
-        h('button', { onclick: () => void api.openLogin() }, 'Войти в Claude…'),
-        h('span', { class: 'link small', onclick: () => void api.login.openHelp() }, 'не получилось?'),
-      ),
-      ...f('ChatGPT Desktop (Codex)', gptOn, h('span', { class: 'small' }, api.isDemo ? 'в демо — обезличенные фикстуры' : 'читает локальные логи Codex (~/.codex/sessions), входа не нужно; облачные задачи могут не отражаться')),
-      ...f('Сессия Claude Desktop', fallback, h('span', { class: 'small' }, 'автоматически, раз в 6 часов, пока «нужен вход»'), tryDesktopNow),
-      ...f('', desktopResult),
+    h('div', { class: 'panel' }, h('h2', {}, 'Данные Codex'), h('div', { class: 'form-grid' },
       ...f('Опрос, сек', poll, h('span', { class: 'small' }, 'пока процент растёт, вдвое чаще')),
       ...f('Склейка пауз, мин', pause, h('span', { class: 'small' }, 'интервалы роста процента')),
       ...f('Хранить сырую активность, дн.', retention, h('span', { class: 'small' }, 'снимки и дневные агрегаты — бессрочно')),
     )),
-    h('div', { class: 'panel', dataset: { testid: 'proxy-panel' } }, h('h2', {}, 'Сеть и прокси'),
-      h('p', { class: 'hint' }, 'Все запросы к claude.ai и вход идут через этот прокси. Для v2rayN / xray обычно SOCKS5, адрес 127.0.0.1, порт 10808 (HTTP — 10809). Логин и пароль не поддерживаются. Ключ запуска --proxy и переменная LIMIT_BUDGET_PROXY важнее этих полей.'),
-      h('div', { class: 'form-grid' },
-        ...f('Режим', proxyMode),
-        ...f('Тип, адрес и порт', proxyScheme, proxyHost, ':', proxyPort, proxyPorts),
-        ...f('', h('button', { class: 'primary', dataset: { testid: 'proxy-apply' }, onclick: applyProxyAndTest }, 'Применить и проверить'))),
-      proxyState,
-      loginAfter),
     h('div', { class: 'panel' }, h('h2', {}, 'Виджет'), h('div', { class: 'form-grid' },
       ...f('Прозрачность', opacity), ...f('Пропускать клики', clickThrough), ...f('Запускать вместе с Windows', autostart),
-      ...f('Данные программы', h('button', { dataset: { testid: 'open-data' }, onclick: () => void api.openDataFolder() }, 'Открыть папку данных'), h('span', { class: 'small' }, 'настройки, база, отчёты шага 0')))),
-    h('div', { class: 'panel' }, h('h2', {}, 'Шаг 0: спайк по источникам данных'), h('p', { class: 'hint' }, 'Проверяет эндпоинт использования claude.ai, долговечность входа и rollout-логи Codex, пишет обезличенный отчёт data-sources.generated.md.'),
-      h('div', { class: 'row-inline' }, h('button', { onclick: async (e: Event) => { const b = e.target as HTMLButtonElement; b.disabled = true; const r = await api.runSpike().finally(() => (b.disabled = false)); spikeOut.textContent = `${r.summary.join('\n')}\n\nОтчёт: ${r.file}`; } }, 'Запустить спайк')),
-      (spikeOut = h('pre', { class: 'small', style: 'white-space:pre-wrap' }))),
+      ...f('Данные программы', h('button', { dataset: { testid: 'open-data' }, onclick: () => void api.openDataFolder() }, 'Открыть папку данных'), h('span', { class: 'small' }, 'настройки и история')))),
     h('div', { class: 'row-inline' }, save, status),
   ];
 }
-let spikeOut: HTMLElement = h('pre');
 
 // --- запуск --------------------------------------------------------------------------------
 
@@ -678,15 +580,9 @@ api.onState((s) => {
   else renderHeader();
 });
 function navigate(target: string): void {
-  const [t, focus] = target.split(':') as [Tab, string | undefined];
-  if (!TABS.some(([x]) => x === t)) return;
-  ui.focus = focus ?? '';
-  if (t === ui.tab) {
-    // Смена хеша после щелчка по вкладке уже отрисована; перерисовываем только ради прокрутки к нужному месту.
-    if (ui.focus) void render();
-  } else go(t);
+  const tab = target as Tab;
+  if (tab !== ui.tab && TABS.some(([id]) => id === tab)) go(tab);
 }
 window.addEventListener('hashchange', () => navigate(location.hash.slice(1)));
-// Окно уже открыто, а из трея или виджета просят показать, например, настройки прокси.
 api.onTab((target) => navigate(target));
 void refresh();

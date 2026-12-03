@@ -1,8 +1,8 @@
 {
   "name": "@limit-budget/app",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
-  "description": "Виджет лимитов Claude / Codex (Electron + TypeScript)",
+  "description": "Виджет лимитов Codex (Electron + TypeScript)",
   "main": "dist/main.js",
   "author": "dancyuser",
   "license": "MIT",

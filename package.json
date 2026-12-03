@@ -1,8 +1,8 @@
 {
   "name": "limit-budget",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
-  "description": "Плавающий виджет Windows: бюджетирование лимитов Claude (позже Codex) по рабочему расписанию",
+  "description": "Плавающий виджет Windows: бюджетирование лимитов Codex по рабочему расписанию",
   "license": "MIT",
   "author": "dancyuser",
   "homepage": "https://github.com/dancyuser/limit-budget#readme",
@@ -17,7 +17,6 @@
     "typecheck": "tsc -p packages/core --noEmit && tsc -p packages/app --noEmit",
     "test": "vitest run",
     "start": "npm run build && electron packages/app/dist/main.js",
-    "start:proxy": "npm run build && electron packages/app/dist/main.js --proxy 10808",
     "demo": "npm run build && electron packages/app/dist/main.js --demo",
     "smoke": "npm run build && electron packages/app/dist/main.js --demo --smoke",
     "cli": "node packages/app/dist/cli.js",

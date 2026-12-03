@@ -5,7 +5,6 @@ import {
   MINUTE,
   SignalEngine,
   attribute,
-  buildTimeline,
   computeStats,
   dailySeries,
   detectAnomalies,
@@ -15,6 +14,8 @@ import {
   growthIntervals,
   kSamples,
   peakIntervals,
+  quotaHighWater,
+  quotaHistory,
   rate5hAt,
   speed7d as computeSpeed7d,
   toZoned,
@@ -36,10 +37,10 @@ import {
   type UsageStats,
 } from '@limit-budget/core';
 import type { Store, StoredAnomaly, StoredNote } from './db.js';
-import { AuthRequiredError, PollTimeoutError, isTransientError } from './errors.js';
+import { AuthRequiredError, NetworkError, PollTimeoutError, isTransientError } from './errors.js';
 import { budgetSettings, mergeSettings, type AppSettings } from './settings.js';
 
-export type ProviderStatus = 'ok' | 'stale' | 'needs-login' | 'error' | 'waiting' | 'disabled';
+export type ProviderStatus = 'ok' | 'stale' | 'needs-login' | 'error' | 'waiting';
 
 export interface ProviderView {
   id: ProviderId;
@@ -79,6 +80,7 @@ export interface ServiceEvents {
 interface Runtime {
   provider: UsageProvider;
   ticks: Tick[];
+  highWater: Tick | null;
   engine: SignalEngine;
   open: { id: number; iv: GrowthInterval; lastGrowthTs: number } | null;
   lastOkAt: number | null;
@@ -112,7 +114,6 @@ function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> 
 const POLL_TIMEOUT_MS = 30_000;
 /** Паузы между повторами после временного сбоя связи, секунды; дальше действует обычный интервал опроса. */
 export const RETRY_STEPS_SEC = [5, 10, 20, 30];
-const LABELS: Record<ProviderId, string> = { claude: 'Claude', chatgpt: 'ChatGPT Desktop (Codex)' };
 const KEEP_TICKS_MS = 35 * DAY;
 
 export interface ServiceOptions {
@@ -151,9 +152,11 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     this.mode = this.store.getMode();
     const now = this.clock();
     for (const provider of opts.providers) {
+      const ticks = this.store.getTicks(provider.id, now - KEEP_TICKS_MS, now);
       this.rt.set(provider.id, {
         provider,
-        ticks: this.store.getTicks(provider.id, now - KEEP_TICKS_MS, now),
+        ticks,
+        highWater: quotaHistory(ticks).at(-1) ?? null,
         engine: new SignalEngine(this.settings.signals),
         open: null,
         lastOkAt: this.store.lastSnapshotTs(provider.id),
@@ -222,7 +225,7 @@ export class UsageService extends EventEmitter<ServiceEvents> {
    */
   private nextDelay(): { ms: number; retry: boolean } {
     const base = Math.max(10, this.settings.pollIntervalSec);
-    const failing = [...this.rt.values()].filter((r) => r.transient && this.settings.providers[r.provider.id]?.enabled);
+    const failing = [...this.rt.values()].filter((r) => r.transient);
     if (failing.length) {
       const step = RETRY_STEPS_SEC[Math.max(...failing.map((r) => r.failures)) - 1];
       if (step !== undefined && step < base) return { ms: step * 1000, retry: true };
@@ -243,7 +246,6 @@ export class UsageService extends EventEmitter<ServiceEvents> {
   /** Один круг опроса всех включённых провайдеров. Публичный: его же используют тесты и CLI. */
   async pollOnce(): Promise<void> {
     for (const rt of this.rt.values()) {
-      if (!this.settings.providers[rt.provider.id]?.enabled) continue;
       await this.pollProvider(rt);
     }
     this.emit('state', this.getViewState());
@@ -254,9 +256,14 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     let newAnomalies: Anomaly[] = [];
     try {
       const snaps = await withTimeout(rt.provider.poll(), this.pollTimeoutMs, `источник не ответил за ${Math.round(this.pollTimeoutMs / 1000)} с`);
-      const source = (rt.provider as { source?: string }).source ?? rt.provider.id;
+      const observedAt = snaps[0]?.observedAt ?? this.clock();
+      const last = rt.ticks.at(-1);
+      const source = snaps[0]?.source ?? (rt.provider as { source?: string }).source ?? rt.provider.id;
+      if (source === 'codex-rollout' && last?.source === 'codex-account' && observedAt <= last.ts) {
+        throw new NetworkError('Свежий снимок аккаунта недоступен');
+      }
       const rows: Snapshot[] = snaps.map((s) => ({
-        ts: now,
+        ts: observedAt,
         provider: rt.provider.id,
         window: s.window,
         bucket: s.bucket,
@@ -264,25 +271,27 @@ export class UsageService extends EventEmitter<ServiceEvents> {
         resetsAt: s.resetsAt ? s.resetsAt.getTime() : null,
         source,
       }));
-      if (rows.length) {
+      rt.growingNow = false;
+      if (rows.length && (!last || observedAt > last.ts)) {
         this.store.insertSnapshots(rows);
         const tick = groupTicks(rows)[0];
-        const prev = rt.ticks.at(-1) ?? null;
+        const prev = rt.highWater;
+        rt.highWater = quotaHighWater(prev, tick);
         rt.ticks.push(tick);
         const cutoff = now - KEEP_TICKS_MS;
         while (rt.ticks.length && rt.ticks[0].ts < cutoff) rt.ticks.shift();
-        this.trackGrowth(rt, prev, tick);
+        this.trackGrowth(rt, prev, rt.highWater);
       }
-      rt.lastOkAt = now;
+      rt.lastOkAt = Math.max(rt.lastOkAt ?? -Infinity, observedAt);
       rt.error = null;
       rt.needsLogin = false;
       rt.failures = 0;
       rt.transient = false;
-      await this.syncExtras(rt, now);
     } catch (e) {
       rt.failures++;
       rt.transient = isTransientError(e);
       rt.growingNow = false;
+      rt.needsLogin = false;
       if (e instanceof AuthRequiredError) {
         rt.needsLogin = true;
         rt.error = 'нужен вход';
@@ -297,6 +306,7 @@ export class UsageService extends EventEmitter<ServiceEvents> {
       }
     }
 
+    await this.syncExtras(rt, now);
     this.periodic(rt, now, (a) => (newAnomalies = a));
     const view = this.buildView(rt, now);
     if (view.budget && rt.ticks.length) {
@@ -342,19 +352,22 @@ export class UsageService extends EventEmitter<ServiceEvents> {
         );
       }
       if (rt.provider.tasks) {
-        const known = this.store.getTasks(rt.provider.id, since.getTime(), now);
+        const taskKey = (start: number, end: number | null, source: string) => JSON.stringify([start, end, source]);
+        const known = new Set(this.store.getTasks(rt.provider.id, since.getTime(), now).map((t) => taskKey(t.start, t.end, t.source)));
         for (const t of await rt.provider.tasks(since)) {
-          const dup = known.some((k) => k.start === t.start.getTime() && k.source === (t.source ?? 'api'));
-          if (dup) continue;
-          const id = this.store.startTask({
+          if (!t.end || t.end.getTime() > now) continue;
+          const key = taskKey(t.start.getTime(), t.end.getTime(), t.source ?? 'api');
+          if (known.has(key)) continue;
+          known.add(key);
+          this.store.startTask({
             provider: rt.provider.id,
             surface: t.surface ?? null,
             start: t.start.getTime(),
+            end: t.end.getTime(),
             source: t.source ?? 'api',
             model: t.model ?? null,
             effort: t.effort ?? null,
           });
-          if (t.end) this.store.endTask(id, t.end.getTime());
         }
       }
     } catch (e) {
@@ -414,11 +427,6 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     const from = now - 2 * DAY;
     const ticks = rt.ticks.filter((t) => t.ts >= from - HOUR);
     const intervals = growthIntervals(ticks, { pauseMs: this.settings.pauseThresholdMin * MINUTE });
-    const timeline = buildTimeline({
-      tasks: this.store.getTasks(rt.provider.id, from, now),
-      samples: this.store.getModelSamples(rt.provider.id, from, now),
-      now,
-    });
     const byDay = new Map<string, GrowthInterval[]>();
     for (const iv of intervals) {
       const day = toZoned(iv.start + (iv.end - iv.start) / 2, tz).dateKey;
@@ -426,7 +434,7 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     }
     const days = [...byDay.keys()];
     const rows = days.flatMap((day) =>
-      attribute(byDay.get(day)!, timeline).map((r) => ({
+      attribute(byDay.get(day)!, []).map((r) => ({
         provider: rt.provider.id,
         day,
         surface: r.surface,
@@ -459,13 +467,12 @@ export class UsageService extends EventEmitter<ServiceEvents> {
 
   private buildView(rt: Runtime, now: number): ProviderView {
     const id = rt.provider.id;
-    const enabled = !!this.settings.providers[id]?.enabled;
     const last = rt.ticks.at(-1) ?? null;
     const staleAfter = Math.max(3 * this.settings.pollIntervalSec * 1000, 5 * MINUTE);
     const stale = rt.lastOkAt === null || now - rt.lastOkAt > staleAfter;
     const rate5h = rt.ticks.length ? rate5hAt(rt.ticks, rt.ticks.length - 1) : null;
     let budget: BudgetState | null = null;
-    if (last && enabled) {
+    if (last) {
       budget = evaluateBudget(
         {
           now,
@@ -477,22 +484,21 @@ export class UsageService extends EventEmitter<ServiceEvents> {
           k: rt.kEst,
           rate5h,
           speed7d: rt.speed,
-          stale,
+          stale: stale || !!rt.error || last.source === 'codex-rollout',
         },
         this.budget(),
       );
     }
     let status: ProviderStatus = 'ok';
-    if (!enabled) status = 'disabled';
-    else if (rt.needsLogin) status = 'needs-login';
+    if (rt.needsLogin) status = 'needs-login';
     else if (!last) status = rt.error ? 'error' : 'waiting';
     else if (stale) status = 'stale';
     else if (rt.error) status = 'error';
     const task = rt.openTaskId !== null ? this.store.openTask(id) : null;
     return {
       id,
-      label: LABELS[id],
-      enabled,
+      label: 'Codex',
+      enabled: true,
       capabilities: rt.provider.capabilities,
       status,
       error: rt.error,
@@ -593,11 +599,15 @@ export class UsageService extends EventEmitter<ServiceEvents> {
   }
 
   notes(): StoredNote[] {
-    return this.store.listNotes();
+    return this.store.listNotes(200, 'chatgpt');
   }
 
   anomalies(): StoredAnomaly[] {
-    return this.store.listAnomalies();
+    return this.store.listAnomalies(200, 'chatgpt');
+  }
+
+  localTasks(from: number, to: number) {
+    return this.store.getTasks('chatgpt', from, to).filter((task) => task.source === 'rollout' && task.end !== null);
   }
 
   /** Статистика за период по данным из базы. */
@@ -615,6 +625,7 @@ export class UsageService extends EventEmitter<ServiceEvents> {
       now,
       vacations: this.store.vacationRanges(),
       pauseMs: this.settings.pauseThresholdMin * MINUTE,
+      attributeQuota: false,
     });
   }
 

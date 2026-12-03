@@ -7,7 +7,7 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { RolloutSource } from './chatgpt.js';
+import type { RolloutSource } from './codex.js';
 
 export interface CodexRolloutOptions {
   /** Каталог sessions. По умолчанию `$CODEX_HOME/sessions`, иначе `~/.codex/sessions`. */
@@ -45,7 +45,13 @@ async function readTail(path: string, size: number, tailBytes: number): Promise<
     const buf = Buffer.alloc(length);
     const { bytesRead } = await fh.read(buf, 0, length, start);
     const lines = buf.toString('utf8', 0, bytesRead).split('\n');
-    if (start > 0) lines.shift();
+    if (start > 0) {
+      lines.shift();
+      const head = Buffer.alloc(Math.min(start, 64 * 1024));
+      const first = await fh.read(head, 0, head.length, 0);
+      const newline = head.subarray(0, first.bytesRead).indexOf(10);
+      if (newline !== -1) lines.unshift(head.toString('utf8', 0, newline));
+    }
     return lines.map((l) => l.replace(/\r$/, '')).filter((l) => l !== '');
   } finally {
     await fh.close();

@@ -1,8 +1,7 @@
 import { HOUR, addDays, formatHm, parseHm, toZoned, tzOffsetMinutes, weekdayOf, zonedToMs } from './time.js';
 
 /**
- * Профиль пиковых часов. Задаётся в поясе, где Anthropic объявляет пик (America/Los_Angeles),
- * а пересчёт в UTC+3 делает Intl: переходы на летнее и зимнее время США получаются сами.
+ * Пользовательский профиль пиковых часов. Пересчёт из заданного пояса и сезонные смещения учитывает Intl.
  */
 export interface PeakProfile {
   enabled: boolean;

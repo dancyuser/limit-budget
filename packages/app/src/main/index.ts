@@ -11,7 +11,6 @@ import {
   nativeImage,
   powerMonitor,
   screen,
-  session,
   shell,
 } from 'electron';
 import {
@@ -30,21 +29,16 @@ import {
   type SignalEvent,
   type UsageProvider,
 } from '@limit-budget/core';
-import { ChatGptProvider, StaticRolloutSource } from '../providers/chatgpt.js';
+import { CodexProvider, parseTasks } from '../providers/codex.js';
+import { CodexAppServer } from '../providers/codexAppServer.js';
 import { CodexRolloutSource } from '../providers/codexFiles.js';
-import { ClaudeProvider } from '../providers/claude.js';
 import { codexRolloutFixture } from '../providers/fixtures.js';
 import { Store } from '../shared/db.js';
+import { daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv } from '../shared/export.js';
 import { NetworkError } from '../shared/errors.js';
-import { seedKnownEvents } from '../shared/knownEvents.js';
-import { blocksCsv, daysCsv, modelsCsv, snapshotsCsv } from '../shared/export.js';
-import type { LoginResult, ProxyInfo, ProxyTestResult, SignalPayload } from '../shared/ipc.js';
-import { describeProxy, effectiveProxy, parseProxy, proxyFromLaunch, type ProxyMode, type ProxySource } from '../shared/proxy.js';
+import type { SignalPayload } from '../shared/ipc.js';
 import { UsageService, type ViewState } from '../shared/service.js';
-import { ClaudeWebSession } from './claudeSession.js';
-import { LoginInputError } from '../shared/loginCookie.js';
 import { gaugePng } from './icon.js';
-import { runSpike } from './spike.js';
 
 const argv = process.argv;
 const DEMO = argv.includes('--demo');
@@ -61,22 +55,9 @@ const demoSpeed = (() => {
 app.setName('LimitBudget');
 // Для проверки со снимками экрана: без GPU захват страницы работает и в сеансе без дисплея.
 if (SMOKE) app.disableHardwareAcceleration();
-app.setPath('userData', join(app.getPath('appData'), DEMO ? 'LimitBudget-demo' : 'LimitBudget'));
+app.setPath('userData', SMOKE && DEMO ? join(smokeDir, 'profile') : join(app.getPath('appData'), DEMO ? 'LimitBudget-demo' : 'LimitBudget'));
 const gotLock = DEMO || app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
-
-// Прокси из ключа запуска или окружения задаётся ещё до готовности Chromium, чтобы ни один запрос не ушёл напрямую.
-// Если значение не разобрать, программа не стартует: молча идти в обход прокси нельзя.
-let launchProxyError: string | null = null;
-try {
-  const early = effectiveProxy(argv, process.env, null);
-  if (early.source !== 'settings') {
-    if (early.proxy.mode === 'fixed') app.commandLine.appendSwitch('proxy-server', early.proxy.rules);
-    else if (early.proxy.mode === 'direct') app.commandLine.appendSwitch('no-proxy-server');
-  }
-} catch (e) {
-  launchProxyError = (e as Error).message;
-}
 
 const WIDGET_W = 372;
 const COMPACT_H = 36;
@@ -87,10 +68,7 @@ let store: Store;
 let service: UsageService;
 let widget: BrowserWindow | null = null;
 let dashboard: BrowserWindow | null = null;
-let loginHelp: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let claudeSession: ClaudeWebSession | null = null;
-let lastDesktopTry = 0;
 /** Только для проверки: демо-источник отвечает «нет связи» (--smoke-offline). */
 let demoOffline = false;
 let logFile = '';
@@ -111,98 +89,6 @@ function applyAutostart(openAtLogin: boolean): void {
   else app.setLoginItemSettings({ openAtLogin, path: process.execPath, args: [app.getAppPath()] });
 }
 
-// --- прокси --------------------------------------------------------------------------------
-
-let currentProxy: { proxy: ProxyMode; source: ProxySource; raw: string } = { proxy: { mode: 'system' }, source: 'settings', raw: '' };
-
-function sessionsToProxy(): Electron.Session[] {
-  return [session.defaultSession, claudeSession?.ses].filter((s): s is Electron.Session => !!s);
-}
-
-/** Применяет прокси ко всем сессиям Chromium (вход и запросы к claude.ai идут через сессию persist:claude). */
-async function applyProxy(sel: typeof currentProxy): Promise<void> {
-  currentProxy = sel;
-  const p = sel.proxy;
-  const config: Electron.ProxyConfig =
-    p.mode === 'fixed'
-      ? { mode: 'fixed_servers', proxyRules: p.rules, proxyBypassRules: '<local>' }
-      : p.mode === 'direct'
-        ? { mode: 'direct' }
-        : { mode: 'system' };
-  for (const s of sessionsToProxy()) {
-    await s.setProxy(config);
-    await s.closeAllConnections(); // уже открытые соединения не должны пережить смену пути
-  }
-  await claudeSession?.reloadPage();
-  log(`прокси: ${describeProxy(p)} (${sel.source === 'launch' ? 'ключ запуска' : sel.source === 'env' ? 'LIMIT_BUDGET_PROXY' : 'настройки'})`);
-}
-
-async function proxyInfo(): Promise<ProxyInfo> {
-  const ses = claudeSession?.ses ?? session.defaultSession;
-  return {
-    raw: currentProxy.raw,
-    source: currentProxy.source,
-    display: describeProxy(currentProxy.proxy),
-    resolved: await ses.resolveProxy('https://claude.ai/'),
-    overridesSettings: currentProxy.source !== 'settings',
-  };
-}
-
-/** Проверка связи с claude.ai по текущему пути. Cloudflare отдаёт на /cdn-cgi/trace код страны выхода; адрес не сохраняется. */
-/** Один запрос тем же путём, каким ходят окна приложения; любой HTTP-ответ считается «дошло». */
-async function probe(ses: Electron.Session, url: string): Promise<{ reachable: boolean; status?: number; ms: number; text?: string; error?: string }> {
-  const t0 = Date.now();
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 12_000);
-  try {
-    const r = await ses.fetch(url, { signal: ac.signal });
-    return { reachable: true, status: r.status, ms: Date.now() - t0, text: await r.text() };
-  } catch (e) {
-    return { reachable: false, ms: Date.now() - t0, error: ac.signal.aborted ? 'нет ответа за 12 секунд' : (e as Error).message };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function testConnection(): Promise<ProxyTestResult> {
-  const ses = claudeSession?.ses ?? session.defaultSession;
-  const resolved = await ses.resolveProxy('https://claude.ai/');
-  const [claude, google] = await Promise.all([probe(ses, 'https://claude.ai/cdn-cgi/trace'), probe(ses, 'https://accounts.google.com/')]);
-  return {
-    reachable: claude.reachable,
-    status: claude.status,
-    ms: claude.ms,
-    resolved,
-    country: claude.text ? /^loc=([A-Z]{2})$/m.exec(claude.text)?.[1] : undefined,
-    error: claude.error,
-    google: { reachable: google.reachable, status: google.status, ms: google.ms, error: google.error },
-    windows: await claudeSession?.describeWindows(),
-  };
-}
-
-function describeTest(r: ProxyTestResult): string {
-  const claude = r.reachable
-    ? `claude.ai отвечает (HTTP ${r.status}) за ${r.ms} мс${r.country ? `, страна выхода ${r.country}` : ''}`
-    : `claude.ai недоступен: ${r.error}`;
-  const google = r.google ? (r.google.reachable ? `; Google отвечает (HTTP ${r.google.status}) за ${r.google.ms} мс` : `; Google недоступен: ${r.google.error}`) : '';
-  return claude + google;
-}
-
-async function networkReport(): Promise<{ lines: string[]; summary: string }> {
-  const info = await proxyInfo();
-  const t = await testConnection();
-  const src = { launch: 'ключ запуска --proxy', env: 'переменная LIMIT_BUDGET_PROXY', settings: 'настройки' }[info.source];
-  return {
-    lines: [
-      `Прокси: ${info.display} (${src})`,
-      `Chromium выбирает для https://claude.ai: ${info.resolved}`,
-      `Связь с claude.ai: ${describeTest(t)}`,
-      ...(t.windows?.length ? [`Открытые окна claude.ai: ${t.windows.map((w) => `${w.kind} ${w.host} → ${w.proxy}`).join('; ')}`] : []),
-    ],
-    summary: `Сеть: прокси ${info.display}; ${describeTest(t)}${t.reachable ? '' : '. Задайте порт: настройки → «Сеть и прокси»'}`,
-  };
-}
-
 // --- провайдеры ----------------------------------------------------------------------------
 
 /** Виртуальные часы демо-режима: время идёт быстрее, чтобы сигналы и графики было видно за минуту. */
@@ -215,41 +101,40 @@ function makeClock(): () => number {
 }
 
 function buildProviders(clock: () => number): UsageProvider[] {
-  // Демо живёт на виртуальных часах и обезличенных фикстурах; настоящий запуск читает локальные логи Codex.
-  const codex = DEMO
-    ? new ChatGptProvider(new StaticRolloutSource(() => codexRolloutFixture(clock())), { source: 'codex-fixture', now: clock })
-    : new ChatGptProvider(new CodexRolloutSource(), { source: 'codex-rollout', now: clock });
-  if (DEMO) {
-    const start = clock() - 14 * DAY;
-    const sim = new UsageSimulator({
-      start,
-      weekResetsAt: zonedToMs('2026-10-26', parseHm('10:00'), 'UTC+3'),
-      schedule: defaultSchedule(),
-      peak: defaultPeakProfile(),
-      seed: 7,
-      ratePerActiveMinute: 0.4,
-    });
-    // История за две недели одним куском; дальше симулятор продолжает идти за виртуальными часами.
-    const history = sim.advance(clock());
-    const rows = history.flatMap((t) => [
-      { ts: t.ts, provider: 'claude' as const, window: '5h' as const, bucket: 'all' as const, usedPct: t.u5h ?? 0, resetsAt: t.r5h, source: 'demo' },
-      { ts: t.ts, provider: 'claude' as const, window: '7d' as const, bucket: 'all' as const, usedPct: t.u7d ?? 0, resetsAt: t.r7d, source: 'demo' },
-    ]);
-    for (let i = 0; i < rows.length; i += 20000) store.insertSnapshots(rows.slice(i, i + 20000));
-    const claude = FakeProvider.simulated(sim, clock);
-    const poll = claude.poll.bind(claude);
-    claude.poll = async () => {
-      if (demoOffline) throw new NetworkError('Нет связи с claude.ai: проверьте интернет и настройки прокси');
-      return poll();
-    };
-    return [claude, codex];
-  }
-  claudeSession = new ClaudeWebSession(log);
-  const claude = new ClaudeProvider(claudeSession, {
-    getOrgId: () => service?.settings.claudeOrgId ?? null,
-    setOrgId: (id) => service.updateSettings({ claudeOrgId: id }),
+  if (!DEMO) return [new CodexProvider(new CodexRolloutSource(), { account: new CodexAppServer(), now: clock })];
+  const start = clock() - 14 * DAY;
+  const sim = new UsageSimulator({
+    start,
+    weekResetsAt: zonedToMs('2026-10-26', parseHm('10:00'), 'UTC+3'),
+    schedule: defaultSchedule(),
+    peak: defaultPeakProfile(),
+    seed: 7,
+    ratePerActiveMinute: 0.4,
   });
-  return [claude, codex];
+  // История за две недели одним куском; дальше симулятор продолжает идти за виртуальными часами.
+  const history = sim.advance(clock());
+  const rows = history.flatMap((t) => [
+    { ts: t.ts, provider: 'chatgpt' as const, window: '5h' as const, bucket: 'all' as const, usedPct: t.u5h ?? 0, resetsAt: t.r5h, source: 'demo' },
+    { ts: t.ts, provider: 'chatgpt' as const, window: '7d' as const, bucket: 'all' as const, usedPct: t.u7d ?? 0, resetsAt: t.r7d, source: 'demo' },
+  ]);
+  for (let i = 0; i < rows.length; i += 20000) store.insertSnapshots(rows.slice(i, i + 20000));
+  const demoTasks = parseTasks(codexRolloutFixture(clock()));
+  demoTasks.forEach((task, i) => store.startTask({
+    provider: 'chatgpt',
+    surface: i === 0 ? 'codex_desktop' : 'codex_cli',
+    start: task.start.getTime(),
+    end: task.end?.getTime(),
+    source: 'rollout',
+    model: task.model,
+    effort: task.effort,
+  }));
+  const codex = FakeProvider.simulated(sim, clock);
+  const poll = codex.poll.bind(codex);
+  codex.poll = async () => {
+    if (demoOffline) throw new NetworkError('Codex App Server недоступен');
+    return (await poll()).map((snapshot) => ({ ...snapshot, source: 'demo' }));
+  };
+  return [codex];
 }
 
 // --- окна ----------------------------------------------------------------------------------
@@ -355,29 +240,6 @@ function openDashboard(tab?: string): void {
   });
 }
 
-/**
- * Окно «Вход в Claude»: основной путь — войти в обычном браузере и перенести cookie sessionKey (входить в Google внутри
- * приложения не нужно); запасной — войти в окне приложения.
- */
-function openLoginHelp(): void {
-  if (loginHelp && !loginHelp.isDestroyed()) {
-    loginHelp.show();
-    loginHelp.focus();
-    return;
-  }
-  loginHelp = new BrowserWindow({
-    width: 660,
-    height: 800,
-    title: 'Вход в Claude',
-    autoHideMenuBar: true,
-    backgroundColor: '#14161b',
-    webPreferences: { preload: preloadPath, contextIsolation: true, sandbox: true, additionalArguments: DEMO ? ['--demo'] : [] },
-  });
-  lockDown(loginHelp);
-  void loginHelp.loadFile(join(rendererDir, 'login.html'));
-  loginHelp.on('closed', () => (loginHelp = null));
-}
-
 /** Окна виджета и дашборда показывают только свои файлы: любые переходы и новые окна запрещены. */
 function lockDown(win: BrowserWindow): void {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -409,7 +271,7 @@ function onSignal(provider: ProviderId, event: SignalEvent): void {
 // --- трей ----------------------------------------------------------------------------------
 
 function trayColor(view: ViewState): [number, number, number] {
-  const p = view.providers.find((x) => x.id === 'claude');
+  const p = view.providers.find((x) => x.id === 'chatgpt');
   const b = p?.budget;
   if (!b || p?.status !== 'ok') return [140, 146, 160];
   if (b.exceeded) return [232, 80, 80];
@@ -419,15 +281,14 @@ function trayColor(view: ViewState): [number, number, number] {
 
 function updateTray(view: ViewState): void {
   if (!tray) return;
-  const p = view.providers.find((x) => x.id === 'claude');
+  const p = view.providers.find((x) => x.id === 'chatgpt');
   const b = p?.budget;
-  // Если время сброса недели прошло, а свежих данных ещё нет, считаем, что неделя началась заново.
-  const week = b?.usedWeek ?? p?.tick?.u7d ?? 0;
-  tray.setImage(nativeImage.createFromBuffer(gaugePng(32, week / 100, trayColor(view))));
+  const week = b?.stale ? p?.tick?.u7d : b?.usedWeek ?? p?.tick?.u7d;
+  tray.setImage(nativeImage.createFromBuffer(gaugePng(32, (week ?? 0) / 100, trayColor(view))));
   const fmt = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${Math.round(v)}%`);
   tray.setToolTip(
     p?.tick
-      ? `Claude · 5ч ${fmt(b?.u5hEffective ?? p.tick.u5h)} · доступно ${fmt(b?.available)} · нед ${fmt(week)} / ${fmt(b?.target)}${view.mode === 'vacation' ? ' · отпуск' : ''}${p.status === 'stale' ? ' · устарело' : ''}`
+      ? `Codex · 5ч ${fmt(b?.stale ? p.tick.u5h : b?.u5hEffective ?? p.tick.u5h)} · нед ${fmt(week)}${b?.stale ? ' · последний снимок' : ` / ${fmt(b?.target)} · доступно ${fmt(b?.available)}`}${view.mode === 'vacation' ? ' · отпуск' : ''}`
       : 'Виджет лимитов',
   );
 }
@@ -437,7 +298,7 @@ function buildTrayMenu(): Menu {
   return Menu.buildFromTemplate([
     { label: 'Показать / скрыть виджет', click: () => (widget?.isVisible() ? widget.hide() : widget?.showInactive()) },
     { label: 'Открыть дашборд', click: () => openDashboard() },
-    { label: 'Обновить сейчас', click: () => void manualRefresh() },
+    { label: 'Обновить сейчас', click: () => void service.pollNow() },
     { type: 'separator' },
     {
       label: service.mode === 'vacation' ? 'Режим: Отпуск (вернуться к работе)' : 'Режим: Работа (включить отпуск)',
@@ -473,82 +334,18 @@ function buildTrayMenu(): Menu {
       },
     },
     { type: 'separator' },
-    // Проверка связи, вход через Claude Desktop, другой способ входа, шаг 0 и папка данных живут во вкладке «Настройки» дашборда.
-    { label: `Прокси: ${describeProxy(currentProxy.proxy)}…`, click: () => openDashboard('settings:proxy') },
-    { label: 'Войти в Claude…', click: () => claudeSession?.openLogin() },
-    { type: 'separator' },
     { label: 'Выход', click: () => app.quit() },
   ]);
-}
-
-async function doSpike() {
-  if (!claudeSession) return { file: '', summary: ['В демо-режиме спайк недоступен'] };
-  const web = claudeSession;
-  const result = await runSpike({
-    fetcher: web,
-    describeCookies: () => web.describeCookies(),
-    hasSession: () => web.hasSessionCookie(),
-    networkReport,
-    outDir: join(app.getPath('userData'), 'spike'),
-    log,
-  });
-  void dialog.showMessageBox({ type: 'info', title: 'Шаг 0: спайк', message: result.summary.join('\n'), detail: `Отчёт: ${result.file}` });
-  void shell.showItemInFolder(result.file);
-  return result;
-}
-
-// --- запасной путь входа: сессия Claude Desktop -------------------------------------------
-//
-// Автоматически — только если включено настройкой (desktopSessionFallback, выключена по умолчанию) и не чаще
-// раза в 6 часов. По явному нажатию кнопки («Через Claude Desktop…») работает всегда, без этих ограничений —
-// нажатие кнопки само по себе и есть согласие на попытку.
-
-async function tryDesktopFallback(): Promise<void> {
-  if (!claudeSession || !service.settings.desktopSessionFallback) return;
-  if (Date.now() - lastDesktopTry < 6 * 3_600_000) return;
-  lastDesktopTry = Date.now();
-  const r = await claudeSession.importFromDesktop().catch((e) => ({ ok: false, message: (e as Error).message }));
-  log(`сессия Claude Desktop (автоматически): ${r.message}`);
-  if (r.ok) void service.pollOnce();
-}
-
-// --- обновление и восстановление связи -----------------------------------------------------
-//
-// После сна и гибернации сеть поднимается не сразу, а старые соединения (в том числе через прокси) остаются мёртвыми.
-// Поэтому: при пробуждении соединения сбрасываются и опрос идёт сразу; если связи ещё нет, сервис повторяет опрос
-// через 5, 10, 20 и 30 секунд; кнопка «Обновить» (в виджете и в трее) делает то же самое по требованию.
-
-/** Опросить сейчас; reset закрывает застарелые соединения и перезагружает скрытую страницу claude.ai. */
-async function refreshNow(opts: { reset: boolean }): Promise<void> {
-  if (opts.reset) await claudeSession?.resetConnections().catch(() => {});
-  await service.pollNow();
-}
-
-/** Ручное обновление: соединения сбрасываются только если с данными что-то не так, иначе хватит обычного опроса. */
-function manualRefresh(): Promise<void> {
-  const p = service.getViewState().providers.find((x) => x.id === 'claude');
-  return refreshNow({ reset: !!p && p.enabled && p.status !== 'ok' });
 }
 
 // --- IPC -----------------------------------------------------------------------------------
 
 function registerIpc(): void {
   ipcMain.handle('state:get', () => service.getViewState());
-  ipcMain.handle('poll:refresh', () => manualRefresh());
+  ipcMain.handle('poll:refresh', () => service.pollNow());
   ipcMain.handle('settings:get', () => service.settings);
-  ipcMain.handle('proxy:get', () => proxyInfo());
-  ipcMain.handle('proxy:test', () => testConnection());
-  ipcMain.handle('settings:update', async (_e, patch) => {
-    // Неверный адрес прокси отвергается до сохранения: прежняя рабочая настройка не теряется.
-    const proxyChanged = patch && typeof patch === 'object' && 'proxy' in patch;
-    if (proxyChanged) parseProxy((patch as { proxy: string | null }).proxy);
+  ipcMain.handle('settings:update', (_e, patch) => {
     const next = service.updateSettings(patch);
-    // Включили провайдера (например, ChatGPT Desktop): данные нужны сразу, а не через минуту.
-    if (patch && typeof patch === 'object' && 'providers' in patch) void service.pollNow();
-    // Ключ запуска и переменная окружения важнее настроек: тогда сохранённое значение просто ждёт своего часа.
-    if (proxyChanged && currentProxy.source === 'settings') {
-      await applyProxy({ proxy: parseProxy(next.proxy), source: 'settings', raw: next.proxy ?? '' });
-    }
     widget?.setOpacity(next.widget.opacity);
     widget?.setAlwaysOnTop(next.widget.alwaysOnTop, 'screen-saver');
     widget?.setIgnoreMouseEvents(next.widget.clickThrough, { forward: true });
@@ -563,46 +360,12 @@ function registerIpc(): void {
     tray?.setContextMenu(buildTrayMenu());
   });
   ipcMain.handle('stats:get', (_e, p: ProviderId, k: PeriodKind, m: PeriodMode) => service.getStats(p, k, m));
+  ipcMain.handle('tasks:get', (_e, from: number, to: number) => service.localTasks(from, to));
   ipcMain.handle('notes:list', () => service.notes());
   ipcMain.handle('notes:add', (_e, text: string, p: ProviderId | null) => service.addNote(text, p));
   ipcMain.handle('notes:delete', (_e, id: number) => store.deleteNote(id));
   ipcMain.handle('anomalies:list', () => service.anomalies());
-  ipcMain.handle('model:set', (_e, p: ProviderId, model: string | null, effort: string | null) => service.setModel(p, model, effort));
-  ipcMain.handle('task:start', (_e, p: ProviderId) => service.startTask(p));
-  ipcMain.handle('task:stop', (_e, p: ProviderId) => service.stopTask(p));
-  // Основной путь входа: открывает окно с claude.ai, вход автоматически обнаруживается и окно закрывается само.
-  ipcMain.handle('login:open', () => claudeSession?.openLogin());
-  ipcMain.handle('login:help', () => openLoginHelp());
-  ipcMain.handle('login:in-app', () => claudeSession?.openLogin());
-  ipcMain.handle('login:page', () => claudeSession?.openPage());
-  // Открывается только фиксированный адрес claude.ai в браузере по умолчанию; адрес из страницы не принимается.
-  ipcMain.handle('login:browser', () => shell.openExternal('https://claude.ai/'));
-  ipcMain.handle('login:import', async (_e, text: string): Promise<LoginResult> => {
-    if (!claudeSession) return { ok: false, message: 'В демо-режиме вход недоступен.' };
-    try {
-      const r = await claudeSession.importSessionKey(String(text ?? ''));
-      if (r.ok) setTimeout(() => loginHelp?.close(), 2500);
-      return r;
-    } catch (e) {
-      if (e instanceof LoginInputError) return { ok: false, message: e.message };
-      log(`вход через cookie: ${(e as Error).message}`);
-      return { ok: false, message: 'Не удалось сохранить cookie. Подробности в журнале.' };
-    }
-  });
-  // По явному нажатию — без ограничений автоматического пути (настройка, 6-часовой интервал).
-  ipcMain.handle('login:desktop', async (): Promise<LoginResult> => {
-    if (!claudeSession) return { ok: false, message: 'В демо-режиме вход недоступен.' };
-    try {
-      const r = await claudeSession.importFromDesktop();
-      if (r.ok) setTimeout(() => loginHelp?.close(), 2500);
-      return r;
-    } catch (e) {
-      log(`вход через Claude Desktop: ${(e as Error).message}`);
-      return { ok: false, message: `Не удалось прочитать сессию Claude Desktop: ${(e as Error).message}` };
-    }
-  });
   ipcMain.handle('dashboard:open', (_e, tab?: string) => openDashboard(tab));
-  ipcMain.handle('spike:run', () => doSpike());
   ipcMain.handle('data:open', async () => void (await shell.openPath(app.getPath('userData'))));
   ipcMain.handle('sound:test', (_e, kind: string) => {
     const event: SignalEvent = {
@@ -612,13 +375,13 @@ function registerIpc(): void {
       message: 'Проверка звука',
       reminder: false,
     };
-    widget?.webContents.send('signal', { ...payloadFor('claude', event), muted: false });
+    widget?.webContents.send('signal', { ...payloadFor('chatgpt', event), muted: false });
   });
   ipcMain.handle('sound:pick', async () => {
     const r = await dialog.showOpenDialog({ title: 'Звуковой файл', filters: [{ name: 'Звук', extensions: ['wav', 'mp3', 'ogg'] }], properties: ['openFile'] });
     return r.canceled ? null : r.filePaths[0];
   });
-  ipcMain.handle('export:data', async (_e, p: ProviderId, what: 'snapshots' | 'days' | 'models', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode) => {
+  ipcMain.handle('export:data', async (_e, p: ProviderId, what: 'snapshots' | 'days' | 'models' | 'tasks', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode) => {
     const r = await dialog.showSaveDialog({ title: 'Экспорт', defaultPath: `limits-${p}-${what}.${format}` });
     if (r.canceled || !r.filePath) return null;
     const now = Date.now();
@@ -628,8 +391,13 @@ function registerIpc(): void {
       text = format === 'json' ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
     } else {
       const stats = service.getStats(p, period, mode);
-      const data = what === 'days' ? stats.days : stats.models;
-      text = format === 'json' ? JSON.stringify(data, null, 2) : what === 'days' ? daysCsv(stats) : modelsCsv(stats);
+      if (what === 'tasks') {
+        const tasks = service.localTasks(stats.from, stats.to);
+        text = format === 'json' ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
+      } else {
+        const data = what === 'days' ? stats.days : modelActivity(stats);
+        text = format === 'json' ? JSON.stringify(data, null, 2) : what === 'days' ? daysCsv(stats) : modelsCsv(stats);
+      }
     }
     writeFileSync(r.filePath, '﻿' + text, 'utf8');
     return r.filePath;
@@ -674,6 +442,9 @@ async function runSmoke(): Promise<void> {
     // Первый кадр иногда ещё не нарисован: повторяем несколько раз.
     for (let attempt = 1; attempt <= 4; attempt++) {
       try {
+        // У Electron первый захват после смены вкладки может вернуть предыдущий кадр.
+        await win.webContents.capturePage();
+        await wait(250);
         const img = await win.webContents.capturePage();
         writeFileSync(join(smokeDir, `${name}.png`), img.toPNG());
         return step(`снимок ${name}`);
@@ -714,116 +485,33 @@ async function runSmoke(): Promise<void> {
       await service.pollOnce();
       await wait(800);
       await shot(widget, '07-offline');
-      report.offline = await snap();
+      const offline = await snap();
+      if (!offline.hasError || !offline.refreshButtons) throw new Error('Виджет не показал сбой опроса');
+      report.offline = offline;
       demoOffline = false;
       await exec(widget, `document.querySelector('.notice [data-testid=refresh]').click()`);
       for (let i = 0; i < 20 && (await snap()).hasError; i++) await wait(300);
       await wait(500);
       await shot(widget, '08-after-refresh');
-      report.afterRefresh = await snap();
+      const recovered = await snap();
+      if (recovered.hasError) throw new Error('Данные не обновились после восстановления связи');
+      report.afterRefresh = recovered;
     }
     openDashboard();
     for (const tab of ['overview', 'models', 'heatmap', 'journal', 'settings']) {
-      if (!(await waitFor(dashboard, `[data-tab=${tab}]`))) continue;
+      if (!(await waitFor(dashboard, `[data-tab=${tab}]`))) throw new Error(`Не открылась вкладка ${tab}`);
       await exec(dashboard, `document.querySelector('[data-tab=${tab}]').click()`);
-      await wait(1200);
+      if (!(await waitFor(dashboard, `[data-tab=${tab}].active`))) throw new Error(`Не выбрана вкладка ${tab}`);
+      if (tab === 'models') {
+        const tasks = String(await exec(dashboard, 'document.querySelector("main").innerText'));
+        if (!tasks.includes('ChatGPT Desktop') || !tasks.includes('Codex CLI')) throw new Error('В таблице не видны оба клиента Codex');
+      }
       await shot(dashboard, `03-dashboard-${tab}`);
     }
-    // Панель прокси: показать, а при явно заданном прокси ещё и нажать «Применить и проверить» через интерфейс.
-    await exec(dashboard, `document.querySelector('[data-testid=proxy-panel]').scrollIntoView({ block: 'center' })`);
-    // --smoke-proxy-ui: ввести порт в полях настроек, как это сделает пользователь, и нажать «Применить и проверить».
-    if (argv.includes('--smoke-proxy-ui')) {
-      await exec(
-        dashboard,
-        `(() => {
-          const set = (id, v) => { const el = document.querySelector('[data-testid=' + id + ']'); el.value = v; el.dispatchEvent(new Event('change')); };
-          set('proxy-mode', 'custom'); set('proxy-scheme', 'socks5'); set('proxy-host', '127.0.0.1'); set('proxy-port', '10808');
-        })()`,
-      );
-    }
-    if (currentProxy.source !== 'settings' || argv.includes('--smoke-proxy-ui')) {
-      await exec(dashboard, `document.querySelector('[data-testid=proxy-apply]').click()`);
-      for (let i = 0; i < 40; i++) {
-        const t = String((await exec(dashboard, `document.querySelector('[data-testid=proxy-state]').innerText`)) ?? '');
-        if (/Связь есть|Связи нет|Не применено/.test(t)) break;
-        await wait(500);
-      }
-    }
-    report.proxyPanel = await exec(dashboard, `document.querySelector('[data-testid=proxy-state]').innerText`);
-    await wait(400);
-    await shot(dashboard, '04-dashboard-proxy');
-    report.dashboardText = String((await exec(dashboard, `document.body.innerText`)) ?? '').slice(0, 1500);
-    // Окно входа: по умолчанию показывает автоматический способ (без ввода чего-либо вручную).
-    openLoginHelp();
-    if (await waitFor(loginHelp, '[data-testid=open-login-window]')) {
-      await wait(500);
-      await shot(loginHelp, '05-login');
-      // Кнопка «Через Claude Desktop»: на этой машине его данных для входа нет, поэтому ожидаем понятный отказ.
-      await exec(loginHelp, `document.querySelector('[data-testid=try-desktop]').click()`);
-      for (let i = 0; i < 30; i++) {
-        await wait(500);
-        const t = String((await exec(loginHelp, `document.querySelector('[data-testid=desktop-result]').innerText`)) ?? '');
-        if (t && t !== 'Проверяю…') break;
-      }
-      report.desktopImport = await exec(loginHelp, `document.querySelector('[data-testid=desktop-result]').innerText`);
-      await shot(loginHelp, '05a-login-desktop');
-      // Запасной способ скрыт за <details>: открываем его, чтобы проверить неверный ввод и заведомо неверную cookie.
-      await exec(loginHelp, `document.querySelector('[data-testid=fallback-summary]').click()`);
-      await wait(300);
-      await shot(loginHelp, '05b-login-fallback');
-      const type = (v: string) =>
-        exec(loginHelp, `(() => { const i = document.querySelector('[data-testid=session-key]'); i.value = ${JSON.stringify(v)}; document.querySelector('[data-testid=login-submit]').click(); })()`);
-      const resultText = () => exec(loginHelp, `document.querySelector('[data-testid=login-result]').innerText`);
-      await type('abc');
-      await wait(900);
-      report.loginBadInput = await resultText();
-      if (claudeSession) {
-        await type('sk-ant-sid01-' + 'x'.repeat(60));
-        for (let i = 0; i < 60; i++) {
-          await wait(500);
-          const t = String((await resultText()) ?? '');
-          if (t && t !== 'Проверяю…') break;
-        }
-        report.loginFakeKey = await resultText();
-        report.cookieAfterFake = await claudeSession.hasSessionCookie();
-        await shot(loginHelp, '06-login-result');
-      }
-    }
-    // Проверка User-Agent окна claude.ai (persist:claude): без токена Electron, иначе Google и подобные
-    // сайты отказывают во входе внутри встроенного браузера.
-    if (claudeSession) report.loginUserAgent = claudeSession.ses.getUserAgent();
-    // Окно входа и всплывающее окно Google должны идти через прокси. Контрольный опыт: сессия без прокси до claude.ai не доходит.
-    if (claudeSession && argv.includes('--smoke-windows')) {
-      const web = claudeSession;
-      const pageOf = (host: string) => BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.webContents.getURL().includes(host));
-      web.openLogin();
-      for (let i = 0; i < 60 && !pageOf('claude.ai'); i++) await wait(500);
-      await wait(1500);
-      const loginWin = pageOf('claude.ai');
-      report.loginWindow = loginWin ? { url: new URL(loginWin.webContents.getURL()).host, title: loginWin.getTitle() } : null;
-      // Как это делает кнопка «Войти через Google» на странице: window.open из страницы claude.ai
-      await exec(loginWin ?? null, `window.open('https://accounts.google.com/', '_blank', 'popup,width=520,height=720'); true`);
-      for (let i = 0; i < 40 && !pageOf('google.com'); i++) await wait(500);
-      await wait(1500);
-      const popup = pageOf('google.com');
-      report.googlePopup = popup
-        ? { host: new URL(popup.webContents.getURL()).host, title: popup.getTitle(), sameSession: popup.webContents.session === web.ses }
-        : null;
-      report.windows = await web.describeWindows();
-      report.connection = await testConnection();
-      // Контроль: тот же запрос из сессии без прокси.
-      const direct = session.fromPartition('probe-direct');
-      await direct.setProxy({ mode: 'direct' });
-      report.directProbe = await probe(direct, 'https://claude.ai/cdn-cgi/trace').then((r) => ({ reachable: r.reachable, error: r.error, ms: r.ms }));
-      for (const w of BrowserWindow.getAllWindows()) if (w !== dashboard && w !== widget && w !== loginHelp && !w.isDestroyed()) w.destroy();
-    }
     // Сигнал: звук играет в окне виджета; проверяем, что весь путь проходит без исключений.
-    onSignal('claude', { kind: 'limit-exceeded', severity: 'exceeded', ts: Date.now(), message: 'Проверка (smoke)', reminder: false });
+    onSignal('chatgpt', { kind: 'limit-exceeded', severity: 'exceeded', ts: Date.now(), message: 'Проверка (smoke)', reminder: false });
     await wait(800);
     report.audio = await exec(widget, `window.__lastSound || null`);
-    report.proxy = await proxyInfo();
-    // Сетевую проверку делаем только если прокси задан явно: иначе проверка не нужна и лишнего трафика быть не должно.
-    if (currentProxy.source !== 'settings') report.network = await testConnection();
     report.state = service.getViewState().providers.map((p) => ({ id: p.id, status: p.status, tick: p.tick, available: p.budget?.available, target: p.budget?.target }));
     report.ok = true;
   } catch (e) {
@@ -834,44 +522,9 @@ async function runSmoke(): Promise<void> {
   app.exit(report.ok ? 0 : 1);
 }
 
-/**
- * Окно входа не имеет смысла, пока claude.ai недоступен (например, нужен прокси, а он не задан): вместо пустой
- * страницы с ошибкой предлагаем сразу указать порт прокси.
- */
-async function startLoginFlow(web: ClaudeWebSession): Promise<void> {
-  const t = await testConnection();
-  if (t.reachable) {
-    web.openLogin();
-    return;
-  }
-  const configured = currentProxy.proxy.mode === 'fixed';
-  const r = await dialog.showMessageBox({
-    type: 'warning',
-    title: 'Нет связи с claude.ai',
-    message: configured ? `claude.ai недоступен через прокси ${describeProxy(currentProxy.proxy)}.` : 'claude.ai недоступен напрямую.',
-    detail:
-      'Если у вас включён прокси или VPN (например, v2rayN / xray), укажите его порт: обычно SOCKS5, адрес 127.0.0.1, порт 10808.\n\n' +
-      `Что видит приложение: ${describeTest(t)}.`,
-    buttons: ['Указать прокси', 'Всё равно открыть вход', 'Позже'],
-    defaultId: 0,
-    cancelId: 2,
-  });
-  if (r.response === 0) openDashboard('settings:proxy');
-  else if (r.response === 1) web.openLogin();
-}
-
 // --- запуск --------------------------------------------------------------------------------
 
-app.on('second-instance', (_e, args) => {
-  // Повторный запуск с --proxy переключает уже работающий экземпляр, а не теряется молча.
-  try {
-    const l = proxyFromLaunch(args, {});
-    if (l && l.source === 'launch') void applyProxy({ proxy: parseProxy(l.value), source: 'launch', raw: l.value }).then(() => tray?.setContextMenu(buildTrayMenu()));
-  } catch (e) {
-    dialog.showErrorBox('Неверный адрес прокси', (e as Error).message);
-  }
-  widget?.showInactive();
-});
+app.on('second-instance', () => widget?.showInactive());
 
 app.on('window-all-closed', () => {
   /* живём в трее */
@@ -879,49 +532,27 @@ app.on('window-all-closed', () => {
 
 void app.whenReady().then(async () => {
   if (!gotLock) return;
-  if (launchProxyError) {
-    dialog.showErrorBox('Неверный адрес прокси', `${launchProxyError}\n\nПримеры: --proxy 10808, --proxy socks5://127.0.0.1:10808, --proxy http://127.0.0.1:10809, --proxy off`);
-    app.exit(2);
-    return;
-  }
   const dataDir = app.getPath('userData');
   mkdirSync(dataDir, { recursive: true });
   logFile = join(dataDir, 'widget.log');
   const dbPath = join(dataDir, DEMO ? 'demo.sqlite' : 'usage.sqlite');
   if (DEMO) for (const f of [dbPath, dbPath + '-wal', dbPath + '-shm']) if (existsSync(f)) rmSync(f);
   store = new Store(dbPath);
-  seedKnownEvents(store);
   const clock = makeClock();
-  // Проверка входа через cookie в демо-режиме: сессия создаётся, но опроса claude.ai нет.
-  if (DEMO && argv.includes('--smoke-claude')) claudeSession = new ClaudeWebSession(log);
   service = new UsageService({
     store,
     providers: buildProviders(clock),
     clock,
-    // Второй временный сбой подряд (и затем каждый шестой): скорее всего, соединения протухли, а не просто нет сети.
-    onFailure: (id, failures, transient) => {
-      if (id === 'claude' && transient && (failures === 2 || failures % 6 === 0)) void claudeSession?.resetConnections();
-    },
   });
-  if (DEMO) service.updateSettings({ providers: { chatgpt: { enabled: true } }, signals: { reminderMinutes: 0 } });
+  if (DEMO) service.updateSettings({ signals: { reminderMinutes: 0 } });
 
   service.on('state', (view) => {
     broadcast('state', view);
     updateTray(view);
-    const p = view.providers.find((x) => x.id === 'claude');
-    if (p?.status === 'needs-login') void tryDesktopFallback();
   });
   service.on('signal', ({ provider, event }) => onSignal(provider, event));
   service.on('log', log);
   service.on('anomaly', (a) => log(`возможное изменение лимитов: ${a.note}`));
-
-  // Прокси применяется до того, как что-либо пойдёт в сеть: до окна входа и первого опроса.
-  try {
-    await applyProxy(effectiveProxy(argv, process.env, service.settings.proxy));
-  } catch (e) {
-    log(`сохранённый адрес прокси неверен (${(e as Error).message}); использую системные настройки`);
-    await applyProxy({ proxy: { mode: 'system' }, source: 'settings', raw: '' });
-  }
 
   registerIpc();
   createWidget();
@@ -941,32 +572,20 @@ void app.whenReady().then(async () => {
   }
 
   applyAutostart(service.settings.startWithWindows);
-  if (claudeSession) {
-    const web = claudeSession;
-    web.onLoggedIn = () => {
-      void service.pollOnce();
-      loginHelp?.close();
-    };
-    await web.persistSessionCookies().catch(() => 0);
-    web.startKeepAlive();
-    // Первый запуск: сразу окно входа, без промежуточной страницы — вход занимает один шаг.
-    if (!(await web.hasSessionCookie())) setTimeout(() => void startLoginFlow(web), 1500);
-  }
   powerMonitor.on('resume', () => {
-    log('компьютер проснулся: сбрасываю соединения и обновляю данные');
+    log('компьютер проснулся: обновляю данные Codex');
     // Сеть поднимается не мгновенно: если за 3 секунды её нет, дальше работают повторы сервиса.
-    setTimeout(() => void refreshNow({ reset: true }), 3000);
+    setTimeout(() => void service.pollNow(), 3000);
   });
   powerMonitor.on('unlock-screen', () => {
-    const p = service.getViewState().providers.find((x) => x.id === 'claude');
-    if (p?.enabled && p.status !== 'ok') void refreshNow({ reset: false });
+    const p = service.getViewState().providers.find((x) => x.id === 'chatgpt');
+    if (p?.enabled && p.status !== 'ok') void service.pollNow();
   });
   service.start();
 });
 
 app.on('before-quit', () => {
   service?.stop();
-  claudeSession?.stop();
   try {
     store?.close();
   } catch {

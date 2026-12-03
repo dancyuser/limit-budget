@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ChatGptProvider } from '../src/providers/chatgpt.js';
+import { CodexProvider } from '../src/providers/codex.js';
 import { CodexRolloutSource, defaultCodexDir } from '../src/providers/codexFiles.js';
 
 const roots: string[] = [];
@@ -72,7 +72,7 @@ describe('чтение каталога сессий Codex', () => {
     expect(lines.length).toBeGreaterThan(10);
     expect(lines.length).toBeLessThan(500); // читался хвост, а не весь файл
     for (const l of lines) expect(() => JSON.parse(l)).not.toThrow(); // ни одной обрезанной строки
-    const snaps = await new ChatGptProvider(src, { now: () => NOW }).poll();
+    const snaps = await new CodexProvider(src, { now: () => NOW }).poll();
     expect(snaps.find((s) => s.window === '5h')?.usedPct).toBe(42);
     expect(snaps.find((s) => s.window === '7d')?.usedPct).toBe(77);
   });
@@ -97,7 +97,7 @@ describe('чтение каталога сессий Codex', () => {
     // Сеанс A открыт давно, но писал недавно; сеанс B менялся позже, а последняя запись лимитов в нём старше
     t.file('2026-11-01', 'rollout-A.jsonl', [limits(NOW - 30 * 60_000, 60, 80)], NOW - 20 * 60_000);
     t.file('2026-11-01', 'rollout-B.jsonl', [limits(NOW - 2 * H, 10, 70), ...filler(3)], NOW - 5 * 60_000);
-    const snaps = await new ChatGptProvider(new CodexRolloutSource({ dir: t.dir }), { now: () => NOW }).poll();
+    const snaps = await new CodexProvider(new CodexRolloutSource({ dir: t.dir }), { now: () => NOW }).poll();
     expect(snaps.find((s) => s.window === '5h')?.usedPct).toBe(60);
   });
 
@@ -105,7 +105,7 @@ describe('чтение каталога сессий Codex', () => {
     const t = tree();
     const path = t.file('2026-11-01', 'rollout-live.jsonl', [limits(NOW - 2 * H, 10, 50)], NOW - 2 * H);
     const src = new CodexRolloutSource({ dir: t.dir });
-    const p = new ChatGptProvider(src, { now: () => NOW });
+    const p = new CodexProvider(src, { now: () => NOW });
     expect((await p.poll()).find((s) => s.window === '5h')?.usedPct).toBe(10);
     expect(await src.readLines()).toHaveLength(1);
     appendFileSync(path, limits(NOW - H, 30, 55) + '\n');
@@ -117,7 +117,7 @@ describe('чтение каталога сессий Codex', () => {
     const t = tree();
     const path = t.file('2026-11-01', 'rollout-crlf.jsonl', [], NOW);
     writeFileSync(path, limits(NOW - H, 15, 40) + '\r\n' + '{"timestamp":"2026-11-01T11:5'); // Codex дописывает строку прямо сейчас
-    const snaps = await new ChatGptProvider(new CodexRolloutSource({ dir: t.dir }), { now: () => NOW }).poll();
+    const snaps = await new CodexProvider(new CodexRolloutSource({ dir: t.dir }), { now: () => NOW }).poll();
     expect(snaps.find((s) => s.window === '5h')?.usedPct).toBe(15);
   });
 
@@ -129,7 +129,7 @@ describe('чтение каталога сессий Codex', () => {
       line({ timestamp: new Date(NOW - 3 * H).toISOString(), type: 'event_msg', payload: { type: 'task_started' } }),
       line({ timestamp: new Date(NOW - 2 * H).toISOString(), type: 'event_msg', payload: { type: 'task_complete' } }),
     ], NOW - 2 * H);
-    const tasks = await new ChatGptProvider(new CodexRolloutSource({ dir: t.dir }), { now: () => NOW }).tasks();
+    const tasks = await new CodexProvider(new CodexRolloutSource({ dir: t.dir }), { now: () => NOW }).tasks();
     expect(tasks).toHaveLength(2);
     expect(tasks[0]).toMatchObject({ model: 'gpt-5-codex', effort: 'high', surface: 'codex_local', source: 'rollout' });
     expect((tasks[0].end!.getTime() - tasks[0].start.getTime()) / H).toBe(1);

@@ -1,4 +1,4 @@
-import type { Tick, UsageStats } from '@limit-budget/core';
+import type { TaskRecord, Tick, UsageStats } from '@limit-budget/core';
 
 function cell(v: unknown): string {
   if (v === null || v === undefined) return '';
@@ -14,8 +14,8 @@ const iso = (ms: number | null) => (ms === null ? '' : new Date(ms).toISOString(
 
 export function snapshotsCsv(ticks: Tick[]): string {
   return toCsv(
-    ['ts_utc', 'used_5h', 'resets_5h_utc', 'used_7d', 'resets_7d_utc', 'sonnet_7d', 'opus_7d'],
-    ticks.map((t) => [iso(t.ts), t.u5h, iso(t.r5h), t.u7d, iso(t.r7d), t.sonnet7d ?? null, t.opus7d ?? null]),
+    ['ts_utc', 'used_5h', 'resets_5h_utc', 'used_7d', 'resets_7d_utc', 'source'],
+    ticks.map((t) => [iso(t.ts), t.u5h, iso(t.r5h), t.u7d, iso(t.r7d), t.source ?? null]),
   );
 }
 
@@ -28,8 +28,19 @@ export function daysCsv(s: UsageStats): string {
 
 export function modelsCsv(s: UsageStats): string {
   return toCsv(
-    ['model', 'effort', 'surface', 'growth_minutes', 'task_minutes', 'task_count', 'delta_5h', 'delta_7d', 'pct5h_per_hour', 'pct7d_per_hour', 'estimated'],
-    s.models.map((m) => [m.model, m.effort, m.surface, m.growthMinutes, m.taskMinutes, m.taskCount, m.d5h, m.d7d, m.pct5hPerHour, m.pct7dPerHour, m.estimated ? 1 : 0]),
+    ['model', 'effort', 'surface', 'task_minutes', 'task_count'],
+    modelActivity(s).map((m) => [m.model, m.effort, m.surface, m.taskMinutes, m.taskCount]),
+  );
+}
+
+export function modelActivity(s: UsageStats) {
+  return s.models.map(({ model, effort, surface, taskMinutes, taskCount }) => ({ model, effort, surface, taskMinutes, taskCount }));
+}
+
+export function tasksCsv(tasks: TaskRecord[]): string {
+  return toCsv(
+    ['start_utc', 'end_utc', 'surface', 'model', 'effort', 'source'],
+    tasks.map((t) => [iso(t.start), iso(t.end), t.surface, t.model, t.effort, t.source]),
   );
 }
 

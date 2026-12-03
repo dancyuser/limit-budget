@@ -118,9 +118,9 @@ export function simulateHistory(o: SimOptions, to: number, stepMs = MINUTE): Tic
   return new UsageSimulator(o).advance(to, stepMs);
 }
 
-const CLAUDE_CAPS: ProviderCapabilities = {
+const SIMULATED_CAPABILITIES: ProviderCapabilities = {
   windows: ['5h', '7d'],
-  surfaces: ['chat'],
+  surfaces: ['codex_local'],
   modelBreakdown: false,
   effort: false,
 };
@@ -135,8 +135,8 @@ export class FakeProvider implements UsageProvider {
     private produce: () => WindowSnapshot[] | Promise<WindowSnapshot[]>,
     opts: { id?: UsageProvider['id']; capabilities?: ProviderCapabilities } = {},
   ) {
-    this.id = opts.id ?? 'claude';
-    this.capabilities = opts.capabilities ?? CLAUDE_CAPS;
+    this.id = opts.id ?? 'chatgpt';
+    this.capabilities = opts.capabilities ?? SIMULATED_CAPABILITIES;
   }
 
   async poll(): Promise<WindowSnapshot[]> {

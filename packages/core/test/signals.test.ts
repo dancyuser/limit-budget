@@ -111,7 +111,7 @@ describe('необязательные тихие сигналы', () => {
   it('возможное изменение лимитов подаёт отдельный сигнал', () => {
     const e = new SignalEngine();
     const events = e.update(
-      ctx({ now: at(0) }, { newAnomalies: [{ ts: at(0), provider: 'claude', window: '7d', kind: 'drop', ratio: 1.4 }] }),
+      ctx({ now: at(0) }, { newAnomalies: [{ ts: at(0), provider: 'chatgpt', window: '7d', kind: 'drop', ratio: 1.4 }] }),
     );
     expect(events.map((x) => x.kind)).toContain('limits-changed');
   });

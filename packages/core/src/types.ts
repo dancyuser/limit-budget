@@ -1,10 +1,10 @@
 // Общие типы ядра. Никаких зависимостей от Electron и Node.
 
-export type ProviderId = 'claude' | 'chatgpt';
+/** SQLite использует этот ключ для истории Codex со версии 0.2.0. */
+export type ProviderId = 'chatgpt';
 /** 5h — пятичасовое окно, 7d — недельный лимит. */
 export type WindowName = '5h' | '7d';
-/** Срез недельного лимита: все модели или отдельная модель. */
-export type Bucket = 'all' | 'sonnet' | 'opus';
+export type Bucket = 'all';
 
 // --- Контракт провайдера (раздел «Архитектура» плана) -----------------------
 
@@ -14,6 +14,9 @@ export interface WindowSnapshot {
   bucket: Bucket;
   usedPct: number;
   resetsAt: Date | null;
+  /** Для снимка из журнала это время записи, а не время чтения файла. */
+  observedAt?: number;
+  source?: string;
 }
 
 export interface ActivitySample {
@@ -71,9 +74,7 @@ export interface Tick {
   r5h: number | null;
   u7d: number | null;
   r7d: number | null;
-  /** Недельные срезы по моделям, если тариф их отдаёт. */
-  sonnet7d?: number | null;
-  opus7d?: number | null;
+  source?: string;
 }
 
 /** Строка таблицы activity_interval: интервал роста процента. */
