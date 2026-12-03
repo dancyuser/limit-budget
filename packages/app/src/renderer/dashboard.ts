@@ -104,6 +104,16 @@ function kpi(label: string, value: string, cls = ''): HTMLElement {
   return h('div', { class: 'kpi' }, h('div', { class: 'l' }, label), h('div', { class: `n ${cls}` }, value));
 }
 
+function exchangeStatus(): HTMLElement | null {
+  const lan = view?.lan;
+  if (!lan) return null;
+  const last = lan.lastSync === null ? '' : ' · обмен ' + dateTime(lan.lastSync);
+  const status = lan.error ?? (lan.lastSync === null
+    ? 'Ожидание второго ПК'
+    : view!.now - lan.lastSync > 120_000 ? 'Второй ПК давно не отвечал' : 'История синхронизируется');
+  return h('div', { class: 'notice' }, lan.label + ' ↔ ' + lan.peerLabel + ' · ' + status + last);
+}
+
 function overview(): Node[] {
   if (!stats || !view || !settings) return [h('div', { class: 'empty' }, 'Загрузка…')];
   const s = stats;
@@ -216,7 +226,8 @@ function overview(): Node[] {
       h('tbody', {}, regimeRow('Пик', split.peak), regimeRow('Вне пика', split.offpeak)),
     ),
   );
-  return [...(note ? [note] : []), toolbar, kpis, chart7, chart5, dev, blocks, peak];
+  const exchange = exchangeStatus();
+  return [...(exchange ? [exchange] : []), ...(note ? [note] : []), toolbar, kpis, chart7, chart5, dev, blocks, peak];
 }
 
 // --- Модели и режимы -----------------------------------------------------------------------
@@ -224,6 +235,8 @@ function overview(): Node[] {
 function models(): Node[] {
   if (!stats) return [h('div', { class: 'empty' }, 'Загрузка…')];
   const rows = stats.models;
+  const showDevice = !!view?.lan;
+  const exchange = exchangeStatus();
   const surfaces: Record<string, string> = {
     codex_desktop: 'ChatGPT Desktop',
     codex_cli: 'Codex CLI',
@@ -256,7 +269,7 @@ function models(): Node[] {
     ? h(
         'table',
         {},
-        h('thead', {}, h('tr', {}, ...['Клиент', 'Модель', 'Режим', 'Задач', 'Время задач'].map((x, i) => h('th', { class: i > 2 ? 'num' : '' }, x)))),
+        h('thead', {}, h('tr', {}, showDevice ? h('th', {}, 'Устройство') : null, ...['Клиент', 'Модель', 'Режим', 'Задач', 'Время задач'].map((x, i) => h('th', { class: i > 2 ? 'num' : '' }, x)))),
         h(
           'tbody',
           {},
@@ -264,6 +277,7 @@ function models(): Node[] {
             h(
               'tr',
               {},
+              showDevice ? h('td', {}, r.device ?? '—') : null,
               h('td', {}, surfaces[r.surface ?? ''] ?? '—'),
               h('td', {}, r.model === 'unknown' ? 'не определена' : r.model),
               h('td', {}, r.effort ?? '—'),
@@ -275,11 +289,12 @@ function models(): Node[] {
       )
     : h('div', { class: 'empty' }, 'Данных за период нет.');
   return [
+    ...(exchange ? [exchange] : []),
     toolbar,
     h(
       'div',
       { class: 'panel' },
-      h('h2', {}, 'Завершённые задачи на этом устройстве'),
+      h('h2', {}, showDevice ? 'Завершённые задачи по устройствам' : 'Завершённые задачи на этом устройстве'),
       h('p', { class: 'hint' }, 'Источник — недавние локальные журналы Codex. Размер списания в процентах доступен на уровне аккаунта.'),
       table,
     ),
@@ -288,10 +303,11 @@ function models(): Node[] {
         h('h2', {}, 'Последние задачи'),
         h('button', { onclick: () => void api.exportData(ui.provider, 'tasks', 'csv', ui.kind, ui.mode) }, 'Экспорт задач CSV')),
       h('table', {},
-        h('thead', {}, h('tr', {}, ...['Начало', 'Конец', 'Клиент', 'Модель', 'Режим'].map((label) => h('th', {}, label)))),
+        h('thead', {}, h('tr', {}, ...['Начало', 'Конец', ...(showDevice ? ['Устройство'] : []), 'Клиент', 'Модель', 'Режим'].map((label) => h('th', {}, label)))),
         h('tbody', {}, ...localTasks.slice(-30).reverse().map((t) => h('tr', {},
           h('td', {}, dateTime(t.start)),
           h('td', {}, t.end === null ? '—' : dateTime(t.end)),
+          showDevice ? h('td', {}, t.device ?? '—') : null,
           h('td', {}, surfaces[t.surface ?? ''] ?? '—'),
           h('td', {}, t.model ?? '—'),
           h('td', {}, t.effort ?? '—'))))),

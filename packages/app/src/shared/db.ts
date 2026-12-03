@@ -38,7 +38,7 @@ CREATE INDEX IF NOT EXISTS ix_activity_start ON activity_interval (provider, sta
 
 CREATE TABLE IF NOT EXISTS task_run (
   id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, surface TEXT,
-  start INTEGER NOT NULL, "end" INTEGER, source TEXT NOT NULL, model TEXT, effort TEXT
+  start INTEGER NOT NULL, "end" INTEGER, source TEXT NOT NULL, model TEXT, effort TEXT, turn_key TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_task_start ON task_run (provider, start);
 
@@ -126,6 +126,10 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.db.exec(SCHEMA);
+    const taskColumns = this.db.prepare('PRAGMA table_info(task_run)').all();
+    if (!taskColumns.some((column) => column.name === 'turn_key')) {
+      this.db.exec('ALTER TABLE task_run ADD COLUMN turn_key TEXT');
+    }
   }
 
   close(): void {
@@ -201,10 +205,10 @@ export class Store {
 
   // --- task_run --------------------------------------------------------------
 
-  startTask(t: { provider: ProviderId; surface?: string | null; start: number; end?: number; source: TaskSource; model?: string | null; effort?: string | null }): number {
+  startTask(t: { provider: ProviderId; surface?: string | null; start: number; end?: number; source: TaskSource; model?: string | null; effort?: string | null; turnKey?: string }): number {
     const r = this.db
-      .prepare('INSERT INTO task_run (provider, surface, start, "end", source, model, effort) VALUES (?,?,?,?,?,?,?)')
-      .run(t.provider, t.surface ?? null, t.start, t.end ?? null, t.source, t.model ?? null, t.effort ?? null);
+      .prepare('INSERT INTO task_run (provider, surface, start, "end", source, model, effort, turn_key) VALUES (?,?,?,?,?,?,?,?)')
+      .run(t.provider, t.surface ?? null, t.start, t.end ?? null, t.source, t.model ?? null, t.effort ?? null, t.turnKey ?? null);
     return Number(r.lastInsertRowid);
   }
 
@@ -235,6 +239,7 @@ export class Store {
       source: r.source as TaskSource,
       model: strOrNull(r.model),
       effort: strOrNull(r.effort),
+      ...(r.turn_key ? { turnKey: String(r.turn_key) } : {}),
     };
   }
 

@@ -138,6 +138,7 @@ export function parseTasks(lines: string[]): TaskRun[] {
         end: new Date(ts),
         surface,
         ...(id ? contexts.get(id) : context),
+        ...(id ? { turnKey: createHash('sha256').update('limit-budget turn\0').update(id).digest('hex') } : {}),
         source: 'rollout',
       });
     }
@@ -196,3 +197,4 @@ export class CodexProvider implements UsageProvider {
     return files.flatMap((lines) => parseTasks(lines)).filter((t) => (t.end?.getTime() ?? 0) >= from);
   }
 }
+import { createHash } from 'node:crypto';

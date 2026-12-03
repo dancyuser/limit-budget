@@ -38,6 +38,7 @@ import { daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv } from '../sh
 import { NetworkError } from '../shared/errors.js';
 import type { SignalPayload } from '../shared/ipc.js';
 import { UsageService, type ViewState } from '../shared/service.js';
+import { LanHistory, LanSync, loadLanConfig, type LanStatus } from '../shared/lanSync.js';
 import { gaugePng } from './icon.js';
 
 const argv = process.argv;
@@ -66,6 +67,7 @@ const rendererDir = join(__dirname, 'renderer');
 
 let store: Store;
 let service: UsageService;
+let lan: LanSync | undefined;
 let widget: BrowserWindow | null = null;
 let dashboard: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -360,7 +362,7 @@ function registerIpc(): void {
     tray?.setContextMenu(buildTrayMenu());
   });
   ipcMain.handle('stats:get', (_e, p: ProviderId, k: PeriodKind, m: PeriodMode) => service.getStats(p, k, m));
-  ipcMain.handle('tasks:get', (_e, from: number, to: number) => service.localTasks(from, to));
+  ipcMain.handle('tasks:get', (_e, from: number, to: number) => service.completedTasks(from, to));
   ipcMain.handle('notes:list', () => service.notes());
   ipcMain.handle('notes:add', (_e, text: string, p: ProviderId | null) => service.addNote(text, p));
   ipcMain.handle('notes:delete', (_e, id: number) => store.deleteNote(id));
@@ -387,12 +389,12 @@ function registerIpc(): void {
     const now = Date.now();
     let text: string;
     if (what === 'snapshots') {
-      const ticks = store.getTicks(p, now - 62 * DAY, now);
+      const ticks = service.historyTicks(p, now - 62 * DAY, now);
       text = format === 'json' ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
     } else {
       const stats = service.getStats(p, period, mode);
       if (what === 'tasks') {
-        const tasks = service.localTasks(stats.from, stats.to);
+        const tasks = service.completedTasks(stats.from, stats.to);
         text = format === 'json' ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
       } else {
         const data = what === 'days' ? stats.days : modelActivity(stats);
@@ -539,10 +541,27 @@ void app.whenReady().then(async () => {
   if (DEMO) for (const f of [dbPath, dbPath + '-wal', dbPath + '-shm']) if (existsSync(f)) rmSync(f);
   store = new Store(dbPath);
   const clock = makeClock();
+  let history: LanHistory | undefined;
+  let lanError: LanStatus | undefined;
+  if (!DEMO) {
+    try {
+      const config = loadLanConfig(dataDir);
+      if (config) {
+        history = new LanHistory(store, config);
+        lan = new LanSync(history, () => service.refresh());
+      }
+    } catch (e) {
+      const error = (e as Error).message;
+      log(error);
+      lanError = { label: 'Этот ПК', peerLabel: 'Второй ПК', lastSync: null, error };
+    }
+  }
   service = new UsageService({
     store,
     providers: buildProviders(clock),
     clock,
+    history,
+    lanStatus: () => lan?.status ?? lanError,
   });
   if (DEMO) service.updateSettings({ signals: { reminderMinutes: 0 } });
 
@@ -582,9 +601,11 @@ void app.whenReady().then(async () => {
     if (p?.enabled && p.status !== 'ok') void service.pollNow();
   });
   service.start();
+  lan?.start();
 });
 
 app.on('before-quit', () => {
+  lan?.close();
   service?.stop();
   try {
     store?.close();

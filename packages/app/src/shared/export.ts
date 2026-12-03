@@ -28,19 +28,19 @@ export function daysCsv(s: UsageStats): string {
 
 export function modelsCsv(s: UsageStats): string {
   return toCsv(
-    ['model', 'effort', 'surface', 'task_minutes', 'task_count'],
-    modelActivity(s).map((m) => [m.model, m.effort, m.surface, m.taskMinutes, m.taskCount]),
+    ['model', 'effort', 'surface', 'task_minutes', 'task_count', 'device'],
+    modelActivity(s).map((m) => [m.model, m.effort, m.surface, m.taskMinutes, m.taskCount, m.device]),
   );
 }
 
 export function modelActivity(s: UsageStats) {
-  return s.models.map(({ model, effort, surface, taskMinutes, taskCount }) => ({ model, effort, surface, taskMinutes, taskCount }));
+  return s.models.map(({ model, effort, surface, taskMinutes, taskCount, device }) => ({ model, effort, surface, taskMinutes, taskCount, device }));
 }
 
 export function tasksCsv(tasks: TaskRecord[]): string {
   return toCsv(
-    ['start_utc', 'end_utc', 'surface', 'model', 'effort', 'source'],
-    tasks.map((t) => [iso(t.start), iso(t.end), t.surface, t.model, t.effort, t.source]),
+    ['start_utc', 'end_utc', 'surface', 'model', 'effort', 'source', 'device'],
+    tasks.map((t) => [iso(t.start), iso(t.end), t.surface, t.model, t.effort, t.source, t.device]),
   );
 }
 

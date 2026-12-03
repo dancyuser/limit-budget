@@ -21,6 +21,7 @@ import {
 import { Store } from '../shared/db.js';
 import { blocksCsv, daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv } from '../shared/export.js';
 import { UsageService } from '../shared/service.js';
+import { LanHistory, loadLanConfig } from '../shared/lanSync.js';
 import { budgetSettings } from '../shared/settings.js';
 
 const USAGE = `limit-budget — бюджетирование лимитов Codex
@@ -65,10 +66,11 @@ export function defaultDbPath(): string {
 
 const str = (v: unknown, d: string): string => (typeof v === 'string' ? v : d);
 
-function offlineService(store: Store, providers: ProviderId[]): UsageService {
+function offlineService(store: Store, providers: ProviderId[], history?: LanHistory): UsageService {
   const service = new UsageService({
     store,
     providers: providers.map((id) => new FakeProvider(() => [], { id })),
+    history,
   });
   service.warmUp();
   return service;
@@ -95,9 +97,11 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
     const kind = str(args.period, 'week') as PeriodKind;
     const mode = str(args.mode, 'rolling') as PeriodMode;
     const json = args.json === true || args.format === 'json';
+    const config = loadLanConfig(dirname(dbPath));
+    const history = config ? new LanHistory(store, config) : undefined;
 
     if (cmd === 'status') {
-      const service = offlineService(store, [provider]);
+      const service = offlineService(store, [provider], history);
       const view = service.getViewState();
       if (json) out(JSON.stringify(view, null, 2));
       else {
@@ -117,7 +121,7 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
     }
 
     if (cmd === 'stats') {
-      const service = offlineService(store, [provider]);
+      const service = offlineService(store, [provider], history);
       const s = service.getStats(provider, kind, mode);
       if (json) out(JSON.stringify({ ...s, models: modelActivity(s) }, null, 2));
       else {
@@ -132,16 +136,16 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
 
     if (cmd === 'export') {
       const what = str(args.what, 'snapshots');
-      const service = offlineService(store, [provider]);
+      const service = offlineService(store, [provider], history);
       const now = Date.now();
       let text: string;
       if (what === 'snapshots') {
-        const ticks = store.getTicks(provider, now - 62 * DAY, now);
+        const ticks = service.historyTicks(provider, now - 62 * DAY, now);
         text = json ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
       } else {
         const stats = service.getStats(provider, kind, mode);
         if (what === 'tasks') {
-          const tasks = service.localTasks(stats.from, stats.to);
+          const tasks = service.completedTasks(stats.from, stats.to);
           text = json ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
         } else if (json) {
           text = JSON.stringify(what === 'days' ? stats.days : what === 'models' ? modelActivity(stats) : stats.blocks, null, 2);
@@ -157,11 +161,11 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
     }
 
     if (cmd === 'replay') {
-      const service = offlineService(store, [provider]);
+      const service = offlineService(store, [provider], history);
       const tz = service.schedule.tz;
       const from = typeof args.from === 'string' ? zonedToMs(args.from, 0, tz) : 0;
       const to = typeof args.to === 'string' ? zonedToMs(args.to, 24 * 60, tz) : Date.now();
-      const ticks = store.getTicks(provider, from, to);
+      const ticks = service.historyTicks(provider, from, to);
       const points = replay(ticks, { settings: budgetSettings(service.settings, service.schedule), mode: (ts) => (store.vacationRanges().some((v) => ts >= v.from && (v.to === null || ts < v.to)) ? 'vacation' : 'work') });
       if (json) out(JSON.stringify(points.map((p) => ({ ts: p.ts, tick: p.tick, state: p.state })), null, 2));
       else {
@@ -182,7 +186,7 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
       const days = Number(str(args.days, '7'));
       const maxGapMin = Number(str(args['max-gap'], '5'));
       const now = Date.now();
-      const ticks = store.getTicks(provider, now - days * DAY, now);
+      const ticks = history?.ticks(now - days * DAY, now) ?? store.getTicks(provider, now - days * DAY, now);
       const gaps: Array<{ from: number; to: number; minutes: number }> = [];
       for (let i = 1; i < ticks.length; i++) {
         const gap = (ticks[i].ts - ticks[i - 1].ts) / MINUTE;

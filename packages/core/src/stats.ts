@@ -103,6 +103,7 @@ export interface ModelStatsRow {
   pct5hPerHour: number | null;
   pct7dPerHour: number | null;
   estimated: boolean;
+  device?: string;
 }
 
 export interface RegimeRow {
@@ -252,10 +253,9 @@ export function computeStats(input: StatsInput): UsageStats {
     ? []
     : attribute(intervals, buildTimeline({ tasks: input.tasks, samples: input.samples, now }));
   const tasks = taskTime(input.tasks, from, to);
-  const keyOf = (m: string, e: string | null, s: string | null) => `${m}\u0000${e ?? ''}\u0000${s ?? ''}`;
   const rows = new Map<string, ModelStatsRow>();
-  const row = (m: string, e: string | null, s: string | null): ModelStatsRow => {
-    const k = keyOf(m, e, s);
+  const row = (m: string, e: string | null, s: string | null, device?: string): ModelStatsRow => {
+    const k = JSON.stringify([m, e, s, device]);
     let r = rows.get(k);
     if (!r) {
       r = {
@@ -270,6 +270,7 @@ export function computeStats(input: StatsInput): UsageStats {
         pct5hPerHour: null,
         pct7dPerHour: null,
         estimated: m === UNKNOWN_MODEL,
+        ...(device ? { device } : {}),
       };
       rows.set(k, r);
     }
@@ -282,7 +283,7 @@ export function computeStats(input: StatsInput): UsageStats {
     r.d7d += a.d7d;
   }
   for (const t of tasks) {
-    const r = row(t.model, t.effort, t.surface);
+    const r = row(t.model, t.effort, t.surface, t.device);
     r.taskMinutes += t.minutes;
     r.taskCount += t.count;
   }

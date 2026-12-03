@@ -150,6 +150,7 @@ export interface TaskTimeRow {
   surface: string | null;
   minutes: number;
   count: number;
+  device?: string;
 }
 
 /** Время выполнения завершённых задач по модели и режиму; незавершённая задача учитывается после окончания. */
@@ -160,10 +161,10 @@ export function taskTime(tasks: TaskRecord[], from: number, to: number): TaskTim
     const ms = Math.min(t.end, to) - Math.max(t.start, from);
     if (ms <= 0) continue;
     const model = t.model ?? UNKNOWN_MODEL;
-    const k = key(model, t.effort, t.surface);
+    const k = JSON.stringify([key(model, t.effort, t.surface), t.device]);
     let r = rows.get(k);
     if (!r) {
-      r = { model, effort: t.effort, surface: t.surface, minutes: 0, count: 0 };
+      r = { model, effort: t.effort, surface: t.surface, minutes: 0, count: 0, ...(t.device ? { device: t.device } : {}) };
       rows.set(k, r);
     }
     r.minutes += ms / MINUTE;

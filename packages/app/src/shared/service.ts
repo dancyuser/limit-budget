@@ -37,6 +37,7 @@ import {
   type UsageStats,
 } from '@limit-budget/core';
 import type { Store, StoredAnomaly, StoredNote } from './db.js';
+import type { LanHistory, LanStatus } from './lanSync.js';
 import { AuthRequiredError, NetworkError, PollTimeoutError, isTransientError } from './errors.js';
 import { budgetSettings, mergeSettings, type AppSettings } from './settings.js';
 
@@ -68,6 +69,7 @@ export interface ViewState {
   mode: AppMode;
   peak: { now: boolean; label: string | null };
   providers: ProviderView[];
+  lan?: LanStatus;
 }
 
 export interface ServiceEvents {
@@ -119,6 +121,8 @@ const KEEP_TICKS_MS = 35 * DAY;
 export interface ServiceOptions {
   store: Store;
   providers: UsageProvider[];
+  history?: LanHistory;
+  lanStatus?: () => LanStatus | undefined;
   clock?: () => number;
   /** Сколько ждать ответа источника, мс (по умолчанию 30 с). */
   pollTimeoutMs?: number;
@@ -140,10 +144,14 @@ export class UsageService extends EventEmitter<ServiceEvents> {
   private inFlight: Promise<void> | null = null;
   private nextPollAt: number | null = null;
   private onFailure: ServiceOptions['onFailure'];
+  private history?: LanHistory;
+  private lanStatus?: ServiceOptions['lanStatus'];
 
   constructor(opts: ServiceOptions) {
     super();
     this.store = opts.store;
+    this.history = opts.history;
+    this.lanStatus = opts.lanStatus;
     this.onFailure = opts.onFailure;
     this.clock = opts.clock ?? Date.now;
     this.pollTimeoutMs = opts.pollTimeoutMs ?? POLL_TIMEOUT_MS;
@@ -353,12 +361,15 @@ export class UsageService extends EventEmitter<ServiceEvents> {
       }
       if (rt.provider.tasks) {
         const taskKey = (start: number, end: number | null, source: string) => JSON.stringify([start, end, source]);
-        const known = new Set(this.store.getTasks(rt.provider.id, since.getTime(), now).map((t) => taskKey(t.start, t.end, t.source)));
+        const existing = this.store.getTasks(rt.provider.id, since.getTime(), now);
+        const known = new Set(existing.map((t) => taskKey(t.start, t.end, t.source)));
+        const turns = new Set(existing.flatMap((t) => t.turnKey ? [t.turnKey] : []));
         for (const t of await rt.provider.tasks(since)) {
           if (!t.end || t.end.getTime() > now) continue;
           const key = taskKey(t.start.getTime(), t.end.getTime(), t.source ?? 'api');
-          if (known.has(key)) continue;
+          if (known.has(key) || (t.turnKey && turns.has(t.turnKey))) continue;
           known.add(key);
+          if (t.turnKey) turns.add(t.turnKey);
           this.store.startTask({
             provider: rt.provider.id,
             surface: t.surface ?? null,
@@ -367,6 +378,7 @@ export class UsageService extends EventEmitter<ServiceEvents> {
             source: t.source ?? 'api',
             model: t.model ?? null,
             effort: t.effort ?? null,
+            turnKey: t.turnKey,
           });
         }
       }
@@ -529,6 +541,7 @@ export class UsageService extends EventEmitter<ServiceEvents> {
       mode: this.mode,
       peak: { now: nowPeak, label: next ? `${fmt(next.start)}–${fmt(next.end)}` : null },
       providers: [...this.rt.values()].map((rt) => this.buildView(rt, now)),
+      lan: this.lanStatus?.(),
     };
   }
 
@@ -606,8 +619,16 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     return this.store.listAnomalies(200, 'chatgpt');
   }
 
-  localTasks(from: number, to: number) {
-    return this.store.getTasks('chatgpt', from, to).filter((task) => task.source === 'rollout' && task.end !== null);
+  historyTicks(provider: ProviderId, from: number, to: number): Tick[] {
+    return this.history?.ticks(from, to) ?? this.store.getTicks(provider, from, to);
+  }
+
+  historyTasks(from: number, to: number) {
+    return this.history?.tasks(from, to) ?? this.store.getTasks('chatgpt', from, to);
+  }
+
+  completedTasks(from: number, to: number) {
+    return this.historyTasks(from, to).filter((task) => task.source === 'rollout' && task.end !== null);
   }
 
   /** Статистика за период по данным из базы. */
@@ -616,8 +637,8 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     const bs = this.budget();
     const from = now - 62 * DAY;
     return computeStats({
-      ticks: this.store.getTicks(provider, from, now),
-      tasks: this.store.getTasks(provider, from, now),
+      ticks: this.historyTicks(provider, from, now),
+      tasks: this.historyTasks(from, now),
       samples: this.store.getModelSamples(provider, from, now),
       settings: bs,
       kind,

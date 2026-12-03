@@ -37,6 +37,7 @@ export interface TaskRun {
   model?: string;
   effort?: string;
   source?: TaskSource;
+  turnKey?: string;
 }
 
 export interface ProviderCapabilities {
@@ -94,6 +95,9 @@ export interface TaskRecord {
   source: TaskSource;
   model: string | null;
   effort: string | null;
+  /** Opaque deduplication key from the Codex turn. */
+  turnKey?: string | null;
+  device?: string;
 }
 
 /** Строка model_sample. */
