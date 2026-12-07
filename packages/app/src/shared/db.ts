@@ -21,6 +21,7 @@ import {
   type WindowName,
 } from '@limit-budget/core';
 import { loadSettings, type AppSettings } from './settings.js';
+import type { CloudTask } from './tasks.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS limit_snapshot (
@@ -41,6 +42,11 @@ CREATE TABLE IF NOT EXISTS task_run (
   start INTEGER NOT NULL, "end" INTEGER, source TEXT NOT NULL, model TEXT, effort TEXT, turn_key TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_task_start ON task_run (provider, start);
+
+CREATE TABLE IF NOT EXISTS cloud_task (
+  task_key TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, status TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_cloud_task_updated ON cloud_task (updated_at, task_key);
 
 CREATE TABLE IF NOT EXISTS model_sample (
   ts INTEGER NOT NULL, provider TEXT NOT NULL, surface TEXT, model TEXT, effort TEXT, source TEXT NOT NULL
@@ -146,6 +152,25 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw e;
     }
+  }
+
+  upsertCloudTasks(tasks: CloudTask[]): void {
+    if (!tasks.length) return;
+    const upsert = this.db.prepare(`INSERT INTO cloud_task VALUES (?,?,?)
+      ON CONFLICT(task_key) DO UPDATE SET updated_at=excluded.updated_at, status=excluded.status
+      WHERE excluded.updated_at>cloud_task.updated_at OR
+      (excluded.updated_at=cloud_task.updated_at AND excluded.status<>cloud_task.status AND
+       (cloud_task.status='unknown' OR (excluded.status<>'unknown' AND excluded.status>cloud_task.status)))`);
+    this.tx(() => {
+      for (const task of tasks) upsert.run(task.taskKey, task.updatedAt, task.status);
+    });
+  }
+
+  getCloudTasks(from: number, to: number, limit = -1): CloudTask[] {
+    const rows = this.db.prepare(`SELECT task_key AS taskKey, updated_at AS updatedAt, status
+      FROM cloud_task WHERE updated_at>=? AND updated_at<=?
+      ORDER BY updated_at DESC, task_key DESC LIMIT ?`).all(from, to, limit);
+    return rows.map((row) => ({ taskKey: String(row.taskKey), updatedAt: Number(row.updatedAt), status: String(row.status) }));
   }
 
   // --- limit_snapshot --------------------------------------------------------

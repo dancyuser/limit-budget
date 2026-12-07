@@ -41,7 +41,7 @@ export function parseAccountRateLimits(result: unknown): WindowSnapshot[] {
 }
 
 /** Use the native binary, including from the Windows npm package, without invoking a shell or a .cmd shim. */
-function findCodex(): string | undefined {
+export function findCodex(): string | undefined {
   const override = process.env.LIMIT_BUDGET_CODEX_BIN;
   if (override) return isAbsolute(override) && existsSync(override) ? override : undefined;
   const path = (process.env.PATH ?? '').split(delimiter).map((part) => part.replace(/^"(.*)"$/, '$1')).filter(isAbsolute);
@@ -116,7 +116,7 @@ export class CodexAppServer {
           stop();
         }
       });
-      send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'limit-budget', version: '0.4.0' } } });
+      send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'limit-budget', version: '0.4.1' } } });
     });
   }
 }

@@ -5,6 +5,7 @@ import { isIPv4 } from 'node:net';
 import { join } from 'node:path';
 import { DAY, MINUTE, groupTicks, type Snapshot, type TaskRecord, type Tick } from '@limit-budget/core';
 import type { Store } from './db.js';
+import { cloudStatusPattern, type CloudTask } from './tasks.js';
 
 const ENDPOINT = '/limit-budget/sync/v1';
 const HISTORY = 62 * DAY;
@@ -42,7 +43,7 @@ interface Task {
   effort: string | null;
   turnKey: string | null;
 }
-interface Page { snapshots: Sample[]; tasks: Task[] }
+interface Page { snapshots: Sample[]; tasks: Task[]; cloud?: CloudTask[] }
 type Json = Record<string, unknown>;
 const isObject = (x: unknown): x is Json => typeof x === 'object' && x !== null && !Array.isArray(x);
 const number = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
@@ -98,6 +99,16 @@ function readPage(x: unknown, now: number): Page {
         !textOrNull(t.surface) || !textOrNull(t.model) || !textOrNull(t.effort) ||
         (t.turnKey !== null && (typeof t.turnKey !== 'string' || !/^[a-f0-9]{64}$/.test(t.turnKey)))) {
       throw new Error('Некорректная задача');
+    }
+  }
+  if (x.cloud !== undefined) {
+    if (!Array.isArray(x.cloud) || x.cloud.length > PAGE) throw new Error('Некорректная страница Codex Cloud');
+    for (const task of x.cloud) {
+      if (!isObject(task) || typeof task.taskKey !== 'string' || !/^[a-f0-9]{64}$/.test(task.taskKey) ||
+          !integer(task.updatedAt) || task.updatedAt < earliest || task.updatedAt > latest ||
+          typeof task.status !== 'string' || !cloudStatusPattern.test(task.status)) {
+        throw new Error('Некорректная задача Codex Cloud');
+      }
     }
   }
   return x as unknown as Page;
@@ -170,7 +181,8 @@ class Replica {
     const tasks = db.prepare('SELECT ' + taskColumns + ` FROM task_run
       WHERE provider='chatgpt' AND source='rollout' AND id>? AND "end">=? AND "end"<=?
       ORDER BY id LIMIT ?`).all(after.task, now - HISTORY, now, PAGE).map(toTask);
-    return { snapshots, tasks };
+    const cloud = this.store.getCloudTasks(now - HISTORY, now, PAGE);
+    return { snapshots, tasks, cloud };
   }
 
   accept(page: Page, basedOn: Cursor = EMPTY_CURSOR): Cursor {
@@ -191,6 +203,7 @@ class Replica {
       db.exec('ROLLBACK');
       throw error;
     }
+    if (page.cloud?.length) this.store.upsertCloudTasks(page.cloud);
     return this.remoteCursor();
   }
 

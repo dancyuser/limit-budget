@@ -40,6 +40,7 @@ import type { Store, StoredAnomaly, StoredNote } from './db.js';
 import type { LanHistory, LanStatus } from './lanSync.js';
 import { AuthRequiredError, NetworkError, PollTimeoutError, isTransientError } from './errors.js';
 import { budgetSettings, mergeSettings, type AppSettings } from './settings.js';
+import { taskTime, type ListedTask } from './tasks.js';
 
 export type ProviderStatus = 'ok' | 'stale' | 'needs-login' | 'error' | 'waiting';
 
@@ -70,6 +71,7 @@ export interface ViewState {
   peak: { now: boolean; label: string | null };
   providers: ProviderView[];
   lan?: LanStatus;
+  cloud?: { lastRead: number | null; failed: boolean };
 }
 
 export interface ServiceEvents {
@@ -123,6 +125,7 @@ export interface ServiceOptions {
   providers: UsageProvider[];
   history?: LanHistory;
   lanStatus?: () => LanStatus | undefined;
+  cloudStatus?: () => ViewState['cloud'];
   clock?: () => number;
   /** Сколько ждать ответа источника, мс (по умолчанию 30 с). */
   pollTimeoutMs?: number;
@@ -146,12 +149,14 @@ export class UsageService extends EventEmitter<ServiceEvents> {
   private onFailure: ServiceOptions['onFailure'];
   private history?: LanHistory;
   private lanStatus?: ServiceOptions['lanStatus'];
+  private cloudStatus?: ServiceOptions['cloudStatus'];
 
   constructor(opts: ServiceOptions) {
     super();
     this.store = opts.store;
     this.history = opts.history;
     this.lanStatus = opts.lanStatus;
+    this.cloudStatus = opts.cloudStatus;
     this.onFailure = opts.onFailure;
     this.clock = opts.clock ?? Date.now;
     this.pollTimeoutMs = opts.pollTimeoutMs ?? POLL_TIMEOUT_MS;
@@ -542,6 +547,7 @@ export class UsageService extends EventEmitter<ServiceEvents> {
       peak: { now: nowPeak, label: next ? `${fmt(next.start)}–${fmt(next.end)}` : null },
       providers: [...this.rt.values()].map((rt) => this.buildView(rt, now)),
       lan: this.lanStatus?.(),
+      cloud: this.cloudStatus?.(),
     };
   }
 
@@ -627,8 +633,10 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     return this.history?.tasks(from, to) ?? this.store.getTasks('chatgpt', from, to);
   }
 
-  completedTasks(from: number, to: number) {
-    return this.historyTasks(from, to).filter((task) => task.source === 'rollout' && task.end !== null);
+  listedTasks(from: number, to: number): ListedTask[] {
+    const local = this.historyTasks(from, to).filter((task) => task.source === 'rollout' && task.end !== null);
+    const cloud = this.store.getCloudTasks(from, to).map((task): ListedTask => ({ ...task, source: 'cloud', surface: 'cloud' }));
+    return [...local, ...cloud].sort((a, b) => taskTime(a) - taskTime(b));
   }
 
   /** Статистика за период по данным из базы. */

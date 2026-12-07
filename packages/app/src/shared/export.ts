@@ -1,4 +1,5 @@
-import type { TaskRecord, Tick, UsageStats } from '@limit-budget/core';
+import type { Tick, UsageStats } from '@limit-budget/core';
+import type { ListedTask } from './tasks.js';
 
 function cell(v: unknown): string {
   if (v === null || v === undefined) return '';
@@ -37,10 +38,12 @@ export function modelActivity(s: UsageStats) {
   return s.models.map(({ model, effort, surface, taskMinutes, taskCount, device }) => ({ model, effort, surface, taskMinutes, taskCount, device }));
 }
 
-export function tasksCsv(tasks: TaskRecord[]): string {
+export function tasksCsv(tasks: ListedTask[]): string {
   return toCsv(
-    ['start_utc', 'end_utc', 'surface', 'model', 'effort', 'source', 'device'],
-    tasks.map((t) => [iso(t.start), iso(t.end), t.surface, t.model, t.effort, t.source, t.device]),
+    ['start_utc', 'end_utc', 'surface', 'model', 'effort', 'source', 'device', 'updated_utc', 'status', 'cloud_task_key'],
+    tasks.map((t) => t.source === 'cloud'
+      ? [null, null, t.surface, null, null, t.source, null, iso(t.updatedAt), t.status, t.taskKey]
+      : [iso(t.start), iso(t.end), t.surface, t.model, t.effort, t.source, t.device, null, null, null]),
   );
 }
 

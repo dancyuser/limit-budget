@@ -5,12 +5,12 @@ import type {
   ProviderId,
   Schedule,
   SignalEvent,
-  TaskRecord,
   UsageStats,
 } from '@limit-budget/core';
 import type { StoredAnomaly, StoredNote } from './db.js';
 import type { ViewState } from './service.js';
 import type { AppSettings, SoundChoice } from './settings.js';
+import type { ListedTask } from './tasks.js';
 
 export interface SignalPayload {
   provider: ProviderId;
@@ -35,7 +35,7 @@ export interface Api {
   setSchedule(s: Schedule): Promise<void>;
   setMode(mode: AppMode): Promise<void>;
   getStats(provider: ProviderId, kind: PeriodKind, mode: PeriodMode): Promise<UsageStats>;
-  getTasks(from: number, to: number): Promise<TaskRecord[]>;
+  getTasks(from: number, to: number): Promise<ListedTask[]>;
   listNotes(): Promise<StoredNote[]>;
   addNote(text: string, provider: ProviderId | null): Promise<void>;
   deleteNote(id: number): Promise<void>;

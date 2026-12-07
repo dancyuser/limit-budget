@@ -63,6 +63,10 @@ describe('совместная история квоты', () => {
       a.startTask({ ...run, turnKey: 'b'.repeat(64) });
       b.startTask({ ...run, turnKey: 'b'.repeat(64) });
       b.startTask({ ...run, start: ts + 100, end: ts + minute + 100, turnKey: 'c'.repeat(64) });
+      const cloud = { taskKey: 'e'.repeat(64), updatedAt: ts + 400, status: 'ready' };
+      a.upsertCloudTasks([cloud]);
+      b.upsertCloudTasks([{ ...cloud, updatedAt: ts, status: 'queued' },
+        { taskKey: 'f'.repeat(64), updatedAt: ts + 100, status: 'running' }]);
 
       server.start();
       await sleep(30);
@@ -79,9 +83,13 @@ describe('совместная история квоты', () => {
       expect(histB.tasks(ts, now)).toEqual(histA.tasks(ts, now));
       expect(a.getTasks('chatgpt', ts, now)).toHaveLength(1);
       expect(b.getTasks('chatgpt', ts, now)).toHaveLength(2);
+      expect(a.getCloudTasks(ts, now)).toEqual(b.getCloudTasks(ts, now));
+      expect(a.getCloudTasks(ts, now)).toEqual([cloud, { taskKey: 'f'.repeat(64), updatedAt: ts + 100, status: 'running' }]);
 
       client.close();
       b.startTask({ ...run, start: ts + 200, end: ts + minute + 200, turnKey: 'd'.repeat(64) });
+      const changedCloud = { ...cloud, updatedAt: ts + 500, status: 'failed' };
+      b.upsertCloudTasks([changedCloud]);
       expect(histB.tasks(ts, now)).toHaveLength(3);
       client = new LanSync(histB, () => {});
       client.start();
@@ -89,6 +97,8 @@ describe('совместная история квоты', () => {
       expect(histA.tasks(ts, now)).toEqual(histB.tasks(ts, now));
       expect(histA.tasks(ts, now)).toHaveLength(3);
       expect(histA.ticks(ts, now)).toEqual(ticks);
+      expect(a.getCloudTasks(ts, now)).toEqual(b.getCloudTasks(ts, now));
+      expect(a.getCloudTasks(ts, now)[0]).toEqual(changedCloud);
     } finally {
       client.close();
       server.close();

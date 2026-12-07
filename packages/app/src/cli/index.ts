@@ -145,7 +145,7 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
       } else {
         const stats = service.getStats(provider, kind, mode);
         if (what === 'tasks') {
-          const tasks = service.completedTasks(stats.from, stats.to);
+          const tasks = service.listedTasks(stats.from, stats.to);
           text = json ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
         } else if (json) {
           text = JSON.stringify(what === 'days' ? stats.days : what === 'models' ? modelActivity(stats) : stats.blocks, null, 2);

@@ -6,13 +6,13 @@ import {
   type PeriodMode,
   type ProviderId,
   type Schedule,
-  type TaskRecord,
   type SignalKind,
   type UsageStats,
 } from '@limit-budget/core';
 import type { StoredAnomaly, StoredNote } from '../shared/db.js';
 import type { ViewState } from '../shared/service.js';
 import type { AppSettings, SoundId } from '../shared/settings.js';
+import type { ListedTask } from '../shared/tasks.js';
 import { barChart, heatColor } from './charts.js';
 import { clear, h } from './dom.js';
 import { WEEKDAYS, dateTime, hours, pct, signed } from './format.js';
@@ -23,7 +23,7 @@ const root = document.getElementById('root')!;
 type Tab = 'overview' | 'models' | 'heatmap' | 'journal' | 'settings';
 const TABS: Array<[Tab, string]> = [
   ['overview', 'Обзор'],
-  ['models', 'Локальные задачи'],
+  ['models', 'Задачи'],
   ['heatmap', 'Карта «час × день»'],
   ['journal', 'Журнал'],
   ['settings', 'Настройки'],
@@ -42,7 +42,7 @@ let view: ViewState | null = null;
 let settings: AppSettings;
 let schedule: Schedule;
 let stats: UsageStats | null = null;
-let localTasks: TaskRecord[] = [];
+let tasks: ListedTask[] = [];
 let notes: StoredNote[] = [];
 let anomalies: StoredAnomaly[] = [];
 
@@ -84,7 +84,7 @@ function go(t: Tab): void {
 async function refresh(): Promise<void> {
   [view, settings, schedule] = await Promise.all([api.getState(), api.getSettings(), api.getSchedule()]);
   stats = await api.getStats(ui.provider, ui.kind, ui.mode);
-  [notes, anomalies, localTasks] = await Promise.all([api.listNotes(), api.listAnomalies(), api.getTasks(stats.from, stats.to)]);
+  [notes, anomalies, tasks] = await Promise.all([api.listNotes(), api.listAnomalies(), api.getTasks(stats.from, stats.to)]);
   await render();
 }
 
@@ -237,6 +237,16 @@ function models(): Node[] {
   const rows = stats.models;
   const showDevice = !!view?.lan;
   const exchange = exchangeStatus();
+  const cloud = view?.cloud;
+  const cloudRead = cloud?.lastRead ? dateTime(cloud.lastRead) : null;
+  const cloudMessage = cloud?.failed
+    ? (cloudRead ? `Codex Cloud недоступен. Показаны сохранённые задачи. Последний опрос ${cloudRead}.` : 'Codex Cloud недоступен. Проверьте вход в Codex CLI.')
+    : cloud && !cloudRead ? 'Получаем задачи Codex Cloud…' : null;
+  const cloudStatuses = new Map([
+    ['ready', 'Готова'], ['running', 'Выполняется'], ['queued', 'В очереди'],
+    ['pending', 'Ожидает'], ['failed', 'Ошибка'], ['cancelled', 'Отменена'], ['canceled', 'Отменена'],
+    ['unknown', 'Неизвестен'],
+  ]);
   const surfaces: Record<string, string> = {
     codex_desktop: 'ChatGPT Desktop',
     codex_cli: 'Codex CLI',
@@ -298,20 +308,24 @@ function models(): Node[] {
       h('p', { class: 'hint' }, 'Источник — недавние локальные журналы Codex. Размер списания в процентах доступен на уровне аккаунта.'),
       table,
     ),
-    ...(localTasks.length ? [h('div', { class: 'panel' },
+    h('div', { class: 'panel' },
       h('div', { class: 'row-inline' },
         h('h2', {}, 'Последние задачи'),
         h('button', { onclick: () => void api.exportData(ui.provider, 'tasks', 'csv', ui.kind, ui.mode) }, 'Экспорт задач CSV')),
-      h('table', {},
-        h('thead', {}, h('tr', {}, ...['Начало', 'Конец', ...(showDevice ? ['Устройство'] : []), 'Клиент', 'Модель', 'Режим'].map((label) => h('th', {}, label)))),
-        h('tbody', {}, ...localTasks.slice(-30).reverse().map((t) => h('tr', {},
-          h('td', {}, dateTime(t.start)),
-          h('td', {}, t.end === null ? '—' : dateTime(t.end)),
-          showDevice ? h('td', {}, t.device ?? '—') : null,
-          h('td', {}, surfaces[t.surface ?? ''] ?? '—'),
-          h('td', {}, t.model ?? '—'),
-          h('td', {}, t.effort ?? '—'))))),
-    )] : []),
+      cloudMessage ? h('p', { class: 'hint' }, cloudMessage) : null,
+      tasks.length ? h('table', {},
+        h('thead', {}, h('tr', {}, ...['Начало', 'Конец / обновление', ...(showDevice ? ['Устройство'] : []), 'Клиент', 'Модель', 'Режим / статус'].map((label) => h('th', {}, label)))),
+        h('tbody', {}, ...tasks.slice(-30).reverse().map((t) => {
+          const isCloud = t.source === 'cloud';
+          return h('tr', {},
+            h('td', {}, isCloud ? '—' : dateTime(t.start)),
+            h('td', {}, isCloud ? dateTime(t.updatedAt) : t.end === null ? '—' : dateTime(t.end)),
+            showDevice ? h('td', {}, isCloud ? '—' : t.device ?? '—') : null,
+            h('td', {}, isCloud ? 'Codex Cloud' : surfaces[t.surface ?? ''] ?? '—'),
+            h('td', {}, isCloud ? '—' : t.model ?? '—'),
+            h('td', {}, isCloud ? cloudStatuses.get(t.status) ?? t.status : t.effort ?? '—'));
+        }))) : h('div', { class: 'empty' }, 'Задач за выбранный период нет.'),
+    ),
   ];
 }
 

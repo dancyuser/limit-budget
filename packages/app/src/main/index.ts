@@ -31,6 +31,7 @@ import {
 } from '@limit-budget/core';
 import { CodexProvider, parseTasks } from '../providers/codex.js';
 import { CodexAppServer } from '../providers/codexAppServer.js';
+import { CLOUD_LAST_READ, CloudTaskPoller } from '../providers/codexCloud.js';
 import { CodexRolloutSource } from '../providers/codexFiles.js';
 import { codexRolloutFixture } from '../providers/fixtures.js';
 import { Store } from '../shared/db.js';
@@ -68,6 +69,7 @@ const rendererDir = join(__dirname, 'renderer');
 let store: Store;
 let service: UsageService;
 let lan: LanSync | undefined;
+let cloud: CloudTaskPoller | undefined;
 let widget: BrowserWindow | null = null;
 let dashboard: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -362,7 +364,7 @@ function registerIpc(): void {
     tray?.setContextMenu(buildTrayMenu());
   });
   ipcMain.handle('stats:get', (_e, p: ProviderId, k: PeriodKind, m: PeriodMode) => service.getStats(p, k, m));
-  ipcMain.handle('tasks:get', (_e, from: number, to: number) => service.completedTasks(from, to));
+  ipcMain.handle('tasks:get', (_e, from: number, to: number) => service.listedTasks(from, to));
   ipcMain.handle('notes:list', () => service.notes());
   ipcMain.handle('notes:add', (_e, text: string, p: ProviderId | null) => service.addNote(text, p));
   ipcMain.handle('notes:delete', (_e, id: number) => store.deleteNote(id));
@@ -394,7 +396,7 @@ function registerIpc(): void {
     } else {
       const stats = service.getStats(p, period, mode);
       if (what === 'tasks') {
-        const tasks = service.completedTasks(stats.from, stats.to);
+        const tasks = service.listedTasks(stats.from, stats.to);
         text = format === 'json' ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
       } else {
         const data = what === 'days' ? stats.days : modelActivity(stats);
@@ -544,6 +546,7 @@ void app.whenReady().then(async () => {
   let history: LanHistory | undefined;
   let lanError: LanStatus | undefined;
   if (!DEMO) {
+    cloud = new CloudTaskPoller(store, () => service.refresh());
     try {
       const config = loadLanConfig(dataDir);
       if (config) {
@@ -562,6 +565,7 @@ void app.whenReady().then(async () => {
     clock,
     history,
     lanStatus: () => lan?.status ?? lanError,
+    cloudStatus: () => cloud && { lastRead: Number(store.getMeta(CLOUD_LAST_READ)) || null, failed: cloud.failed },
   });
   if (DEMO) service.updateSettings({ signals: { reminderMinutes: 0 } });
 
@@ -602,9 +606,11 @@ void app.whenReady().then(async () => {
   });
   service.start();
   lan?.start();
+  cloud?.start();
 });
 
 app.on('before-quit', () => {
+  cloud?.close();
   lan?.close();
   service?.stop();
   try {
