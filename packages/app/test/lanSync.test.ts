@@ -44,7 +44,7 @@ describe('совместная история квоты', () => {
     const port = await freePort();
     const primary: LanConfig = {
       role: 'primary', label: 'PC-A', peerLabel: 'PC-B',
-      address: '127.0.0.1', peerAddress: '127.0.0.1', port, key: 'a'.repeat(64),
+      address: '127.0.0.8', peerAddress: '127.0.0.2', peerHost: 'localhost', port, key: 'a'.repeat(64),
     };
     const secondary: LanConfig = { ...primary, role: 'secondary', label: 'PC-B', peerLabel: 'PC-A' };
     const a = new Store(':memory:');

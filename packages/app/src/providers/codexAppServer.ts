@@ -116,7 +116,7 @@ export class CodexAppServer {
           stop();
         }
       });
-      send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'limit-budget', version: '0.4.1' } } });
+      send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'limit-budget', version: '0.4.2' } } });
     });
   }
 }

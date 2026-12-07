@@ -1,4 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createSocket } from 'node:dgram';
+import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIPv4 } from 'node:net';
@@ -21,6 +23,7 @@ export interface LanConfig {
   peerLabel: string;
   address: string;
   peerAddress: string;
+  peerHost?: string;
   port: number;
   key: string;
 }
@@ -52,6 +55,37 @@ const textOrNull = (x: unknown): x is string | null => x === null || (typeof x =
 const label = (x: unknown): x is string => typeof x === 'string' && x.trim().length > 0 && x.length <= 50;
 const lanAddress = (x: unknown): x is string => typeof x === 'string' && isIPv4(x) &&
   /^(?:127[.]|10[.]|192[.]168[.]|172[.](?:1[6-9]|2[0-9]|3[01])[.])/.test(x);
+const lanHost = (x: unknown): x is string => typeof x === 'string' && x.length <= 253 &&
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(x);
+
+async function peerIPv4(config: LanConfig): Promise<string> {
+  if (!config.peerHost) return config.peerAddress;
+  const resolved = await lookup(config.peerHost, { family: 4, all: true });
+  const addresses = resolved.map((value) => value.address).filter(lanAddress);
+  const prefix = config.peerAddress.slice(0, config.peerAddress.lastIndexOf('.') + 1);
+  const address = addresses.find((value) => value.startsWith(prefix)) ?? addresses[0];
+  if (!address || (address.startsWith('127.') && !config.peerAddress.startsWith('127.'))) {
+    throw new Error('Имя второго ПК не разрешается в локальный IPv4');
+  }
+  return address;
+}
+
+function routeIPv4(peer: string, port: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = createSocket('udp4');
+    socket.once('error', (error) => {
+      socket.close();
+      reject(error);
+    });
+    // UDP connect reports the source interface selected by Windows without sending a datagram.
+    socket.connect(port, peer, () => {
+      const { address } = socket.address();
+      socket.close();
+      if (lanAddress(address)) resolve(address);
+      else reject(new Error('Маршрут до второго ПК не использует локальный IPv4'));
+    });
+  });
+}
 
 export function loadLanConfig(dataDirectory: string): LanConfig | null {
   let raw: string;
@@ -70,8 +104,9 @@ export function loadLanConfig(dataDirectory: string): LanConfig | null {
   if (!isObject(x) || !['primary', 'secondary'].includes(String(x.role)) ||
       !label(x.label) || !label(x.peerLabel) || x.label === x.peerLabel ||
       !lanAddress(x.address) || !lanAddress(x.peerAddress) || !integer(x.port) ||
+      (x.peerHost !== undefined && !lanHost(x.peerHost)) ||
       x.port < 1024 || x.port > 65535 || typeof x.key !== 'string' || !/^[a-f0-9]{64}$/i.test(x.key)) {
-    throw new Error('Проверьте роль, названия ПК, локальные IPv4, порт и 32-байтный ключ в lan-sync.json');
+    throw new Error('Проверьте роль, названия ПК, локальные IPv4, peerHost, порт и 32-байтный ключ в lan-sync.json');
   }
   return x as unknown as LanConfig;
 }
@@ -301,12 +336,15 @@ async function bodyOf(stream: AsyncIterable<Uint8Array | string>): Promise<strin
 
 export class LanSync {
   private server: Server | null = null;
+  private listeningAddress: string | null = null;
+  private acceptedPeer: string;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   readonly status: LanStatus;
 
   constructor(private history: LanHistory, private changed: () => void) {
     const c = history.config;
+    this.acceptedPeer = c.peerAddress;
     this.status = { label: c.label, peerLabel: c.peerLabel, lastSync: null, error: null };
   }
 
@@ -316,13 +354,41 @@ export class LanSync {
       void this.exchange();
       return;
     }
-    this.server = createServer({ requestTimeout: 10_000 }, (req, res) => void this.receive(req, res));
-    this.server.once('error', () => {
+    void this.listen();
+  }
+
+  private async listen(): Promise<void> {
+    const c = this.history.config;
+    try {
+      const peer = await peerIPv4(c);
+      const address = c.peerHost ? await routeIPv4(peer, c.port) : c.address;
       if (this.closed) return;
-      this.update('Не удалось открыть локальный порт обмена. Повтор через 15 секунд.');
-      this.timer = setTimeout(() => this.start(), 15_000);
-    });
-    this.server.listen(c.port, c.address);
+      this.acceptedPeer = peer;
+      if (!this.server || this.listeningAddress !== address) {
+        this.server?.close();
+        this.server?.closeAllConnections();
+        const server = createServer({ requestTimeout: 10_000 }, (req, res) => void this.receive(req, res));
+        this.server = server;
+        this.listeningAddress = address;
+        server.once('error', () => {
+          if (this.closed || this.server !== server) return;
+          this.server = null;
+          this.update('Не удалось открыть локальный порт обмена. Повтор через 15 секунд.');
+          this.retryListen(15_000);
+        });
+        server.listen(c.port, address);
+      }
+      if (c.peerHost) this.retryListen(30_000);
+    } catch {
+      if (this.closed) return;
+      this.update('Маршрут до второго ПК недоступен. Повтор через 15 секунд.');
+      this.retryListen(15_000);
+    }
+  }
+
+  private retryListen(delay: number): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.listen(), delay);
   }
 
   close(): void {
@@ -349,8 +415,7 @@ export class LanSync {
   }
 
   private async receive(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const c = this.history.config;
-    if (req.method !== 'POST' || req.url !== ENDPOINT || req.socket.remoteAddress !== c.peerAddress) {
+    if (req.method !== 'POST' || req.url !== ENDPOINT || req.socket.remoteAddress !== this.acceptedPeer) {
       res.writeHead(404).end();
       return;
     }
@@ -392,7 +457,8 @@ export class LanSync {
       const base = replica.acknowledged();
       const send = replica.localPage(base, now);
       const body = JSON.stringify({ at: now, nonce, base, want: replica.remoteCursor(), send });
-      const url = 'http://' + c.peerAddress + ':' + c.port + ENDPOINT;
+      const peer = await peerIPv4(c);
+      const url = 'http://' + peer + ':' + c.port + ENDPOINT;
       const res = await fetch(url, {
         method: 'POST',
         redirect: 'error',

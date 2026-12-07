@@ -35,6 +35,7 @@ const ui = {
   kind: 'week' as PeriodKind,
   mode: 'rolling' as PeriodMode,
   heat: 'pct7dPerHour' as 'pct7dPerHour' | 'pct5hPerHour' | 'minutes',
+  taskSource: 'all' as 'all' | 'local' | 'cloud',
 };
 if (!TABS.some(([t]) => t === ui.tab)) ui.tab = 'overview';
 
@@ -247,6 +248,8 @@ function models(): Node[] {
     ['pending', 'Ожидает'], ['failed', 'Ошибка'], ['cancelled', 'Отменена'], ['canceled', 'Отменена'],
     ['unknown', 'Неизвестен'],
   ]);
+  const listed = tasks.filter((task) => ui.taskSource === 'all' ||
+    (ui.taskSource === 'cloud' ? task.source === 'cloud' : task.source !== 'cloud'));
   const surfaces: Record<string, string> = {
     codex_desktop: 'ChatGPT Desktop',
     codex_cli: 'Codex CLI',
@@ -311,11 +314,15 @@ function models(): Node[] {
     h('div', { class: 'panel' },
       h('div', { class: 'row-inline' },
         h('h2', {}, 'Последние задачи'),
-        h('button', { onclick: () => void api.exportData(ui.provider, 'tasks', 'csv', ui.kind, ui.mode) }, 'Экспорт задач CSV')),
+        h('button', { onclick: () => void api.exportData(ui.provider, 'tasks', 'csv', ui.kind, ui.mode) }, 'Экспорт периода CSV')),
+      seg([['all', 'Все'], ['local', 'Локальные'], ['cloud', 'Облачные']], ui.taskSource, (source) => {
+        ui.taskSource = source;
+        void render();
+      }),
       cloudMessage ? h('p', { class: 'hint' }, cloudMessage) : null,
-      tasks.length ? h('table', {},
+      listed.length ? h('table', {},
         h('thead', {}, h('tr', {}, ...['Начало', 'Конец / обновление', ...(showDevice ? ['Устройство'] : []), 'Клиент', 'Модель', 'Режим / статус'].map((label) => h('th', {}, label)))),
-        h('tbody', {}, ...tasks.slice(-30).reverse().map((t) => {
+        h('tbody', {}, ...listed.slice(-30).reverse().map((t) => {
           const isCloud = t.source === 'cloud';
           return h('tr', {},
             h('td', {}, isCloud ? '—' : dateTime(t.start)),
