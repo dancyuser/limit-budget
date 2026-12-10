@@ -51,6 +51,17 @@ describe('хранилище', () => {
     expect(s.loadSchedule()).toEqual(custom);
   });
 
+  it('сохраняет пустое расписание, его часовой пояс и исключения вместе с настройками', () => {
+    const s = mk();
+    const schedule = { tz: 'Europe/Moscow', blocks: [], exceptions: [{ date: '2026-11-07', type: 'work' as const }] };
+    s.saveSchedule(schedule, { ...defaultSettings(), reserve: 0.25 });
+    expect(s.loadSchedule()).toEqual(schedule);
+    expect(s.loadSettings().reserve).toBe(0.25);
+    expect(() => s.saveSchedule({ ...schedule, exceptions: [...schedule.exceptions, ...schedule.exceptions] }, defaultSettings())).toThrow();
+    expect(s.loadSchedule()).toEqual(schedule);
+    expect(s.loadSettings().reserve).toBe(0.25);
+  });
+
   it('настройки: значения по умолчанию, слияние, переживают перезапись', () => {
     const s = mk();
     expect(s.loadSettings()).toEqual(defaultSettings());

@@ -32,7 +32,7 @@ export interface Api {
   /** Главное окно просит открыть вкладку, например `settings`. */
   onTab(cb: (target: string) => void): () => void;
   getSettings(): Promise<AppSettings>;
-  updateSettings(patch: unknown): Promise<AppSettings>;
+  updateSettings(patch: unknown, schedule?: Schedule): Promise<AppSettings>;
   getSchedule(): Promise<Schedule>;
   setSchedule(s: Schedule): Promise<void>;
   setMode(mode: AppMode): Promise<void>;
@@ -48,7 +48,7 @@ export interface Api {
   openDashboard(tab?: string): Promise<void>;
   /** Открыть в проводнике папку с настройками и базой. */
   openDataFolder(): Promise<void>;
-  testSound(kind: string): Promise<void>;
+  testSound(kind: string, sound: SoundChoice, volume: number): Promise<void>;
   exportData(provider: ProviderId, what: 'snapshots' | 'days' | 'models' | 'tasks' | 'tokens', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode): Promise<string | null>;
   pickSoundFile(): Promise<string | null>;
   widget: {

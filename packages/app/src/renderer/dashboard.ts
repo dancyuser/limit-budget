@@ -2,6 +2,7 @@ import {
   PERIOD_LABELS,
   SIGNAL_KINDS,
   SIGNAL_META,
+  parseFixedOffset,
   type PeriodKind,
   type PeriodMode,
   type ProviderId,
@@ -26,7 +27,7 @@ const TABS: Array<[Tab, string]> = [
   ['overview', 'Обзор'],
   ['models', 'Задачи'],
   ['tokens', 'Токены'],
-  ['heatmap', 'Карта «час × день»'],
+  ['heatmap', 'Карта'],
   ['journal', 'Журнал'],
   ['settings', 'Настройки'],
 ];
@@ -55,42 +56,85 @@ let anomalies: StoredAnomaly[] = [];
 let renderRevision = 0;
 let refreshing: Promise<void> | null = null;
 let dirty = false;
+let pendingUpdate = false;
+let noteDraft = '';
 
-const main = h('main');
+const main = h('main', { id: 'dashboard-content', tabIndex: -1 });
 const header = h('header');
-root.append(h('div', { class: 'dash' }, header, main));
+const feedback = h('div', { class: 'status', role: 'status' });
+root.append(h('div', { class: 'dash' }, h('a', { href: '#dashboard-content', class: 'skip-link', onclick: (event: MouseEvent) => {
+  event.preventDefault();
+  main.focus();
+} }, 'Перейти к содержимому'), header, main));
+
+const tabButtons = TABS.map(([tab, label]) => h('button', { dataset: { tab }, title: tab === 'heatmap' ? 'Карта по дням и часам' : undefined,
+  onclick: () => go(tab) }, label));
+const modeButtons = (['work', 'vacation'] as const).map((mode) => h('button', {
+  onclick: () => void api.setMode(mode).catch((error) => showFeedback(statusMessage(error), 'error')),
+}, mode === 'work' ? 'Работа' : 'Отпуск'));
+header.append(h('h1', {}, 'Лимиты Codex'), h('nav', { class: 'tabs', 'aria-label': 'Разделы' }, ...tabButtons), h('span', { class: 'spacer' }),
+  h('div', { class: 'seg', role: 'group', 'aria-label': 'Режим работы' }, ...modeButtons));
+
+function statusMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (\w+Error: )?/, '');
+}
+
+function showFeedback(message: string, style = ''): void {
+  feedback.className = `status ${style}`;
+  feedback.textContent = message;
+}
+
+function exportButton(label: string, target: Parameters<typeof api.exportData>[1], format: 'csv' | 'json'): HTMLButtonElement {
+  const button = h('button', {}, label);
+  button.onclick = async () => {
+    button.disabled = true;
+    showFeedback('');
+    try {
+      const path = await api.exportData(ui.provider, target, format, ui.kind, ui.mode);
+      if (path) showFeedback(`Файл сохранён: ${path.split(/[\\/]/).at(-1)}`, 'success');
+    } catch (error) {
+      showFeedback(`Экспорт не удался. ${statusMessage(error)}`, 'error');
+    } finally {
+      button.disabled = false;
+      if (button.isConnected && document.activeElement === document.body) button.focus({ preventScroll: true });
+    }
+  };
+  return button;
+}
 
 function seg<T extends string>(items: Array<[T, string]>, value: T, onPick: (v: T) => void, testid?: string): HTMLElement {
   return h(
     'div',
-    { class: 'seg', dataset: testid ? { testid } : {} },
-    ...items.map(([v, label]) => h('button', { class: v === value ? 'active' : '', onclick: () => onPick(v) }, label)),
+    { class: 'seg', role: 'group', dataset: testid ? { testid } : {} },
+    ...items.map(([v, label]) => h('button', { class: v === value ? 'active' : '', 'aria-pressed': String(v === value),
+      dataset: { focus: label }, onclick: () => { if (v !== value) onPick(v); } }, label)),
   );
 }
 
 function renderHeader(): void {
-  clear(header);
-  header.append(
-    h('h1', {}, 'Лимиты Codex'),
-    h('div', { class: 'tabs' }, ...TABS.map(([t, label]) => h('button', { class: t === ui.tab ? 'active' : '', dataset: { tab: t }, onclick: () => go(t) }, label))),
-    h('span', { class: 'spacer' }),
-    seg(
-      [
-        ['work', 'Работа'],
-        ['vacation', 'Отпуск'],
-      ],
-      view?.mode ?? 'work',
-      (m) => void api.setMode(m),
-    ),
-  );
+  const current = view?.mode ?? 'work';
+  for (const button of tabButtons) {
+    const active = button.dataset.tab === ui.tab;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  modeButtons.forEach((button, i) => {
+    const active = current === (i ? 'vacation' : 'work');
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
 }
 
 function go(t: Tab): void {
+  if (t === ui.tab) return;
   ui.tab = t;
   location.hash = t;
   renderRevision++;
+  showFeedback('');
   renderHeader();
-  main.replaceChildren(h('p', { class: 'empty' }, 'Загрузка…'));
+  main.replaceChildren(h('p', { class: 'empty', role: 'status' }, 'Загрузка…'), feedback);
+  main.scrollTop = 0;
   void refresh();
 }
 
@@ -123,23 +167,30 @@ async function readCurrentTab(): Promise<void> {
 }
 
 function refresh(): Promise<void> {
+  pendingUpdate = false;
   dirty = true;
   if (refreshing) return refreshing;
   refreshing = (async () => {
     while (dirty) {
       dirty = false;
-      await readCurrentTab();
+      try { await readCurrentTab(); }
+      catch (error) { if (!dirty) throw error; }
     }
   })().catch(() => {
-    main.replaceChildren(h('p', { class: 'empty' }, 'Не удалось загрузить данные.'));
+    main.replaceChildren(h('p', { class: 'empty', role: 'status' }, 'Не удалось загрузить данные.'),
+      h('button', { onclick: () => void refresh() }, 'Повторить'), feedback);
   }).finally(() => { refreshing = null; });
   return refreshing;
 }
 
 async function render(): Promise<void> {
   const revision = ++renderRevision;
+  const scrollTop = main.scrollTop;
+  pendingUpdate = false;
+  const active = document.activeElement instanceof HTMLElement && main.contains(document.activeElement) ? document.activeElement.dataset.focus : undefined;
   renderHeader();
   clear(main);
+  main.append(feedback);
   if (ui.tab === 'overview') main.append(...overview());
   if (ui.tab === 'models') main.append(...models());
   if (ui.tab === 'tokens') {
@@ -147,7 +198,7 @@ async function render(): Promise<void> {
     if (!range) return;
     const exchange = exchangeStatus();
     if (exchange) main.append(exchange);
-    main.append(h('div', { class: 'row-inline' },
+    main.append(h('div', { class: 'row-inline token-toolbar' },
       seg(Object.entries(PERIOD_LABELS) as Array<[PeriodKind, string]>, ui.kind, (kind) => {
         ui.kind = kind;
         ui.tokenKey = null;
@@ -159,8 +210,8 @@ async function render(): Promise<void> {
         ui.tokenKey = null;
         void refresh();
       }),
-      h('button', { onclick: () => void api.exportData(ui.provider, 'tokens', 'csv', ui.kind, ui.mode) }, 'Экспорт ответов CSV')));
-    const content = h('div', { class: 'token-panels' }, h('p', { class: 'empty' }, 'Загрузка…'));
+      exportButton('Экспорт ответов CSV', 'tokens', 'csv')));
+    const content = h('div', { class: 'token-panels', 'aria-busy': 'true' }, h('p', { class: 'empty', role: 'status' }, 'Загрузка…'));
     main.append(content);
     try {
       const [overview, details] = await Promise.all([
@@ -174,18 +225,38 @@ async function render(): Promise<void> {
         select: (key) => {
           ui.tokenKey = key;
           ui.tokenResponseLimit = 40;
-          void render().then(() => document.getElementById('token-details')?.scrollIntoView({ block: 'start' }));
+          void render().then(() => document.getElementById('token-details')?.focus());
+        },
+        close: () => {
+          const key = ui.tokenKey;
+          ui.tokenKey = null;
+          void render().then(() => main.querySelector<HTMLElement>(`[data-focus="task-${CSS.escape(key ?? '')}"]`)?.focus());
         },
         moreTasks: () => { ui.tokenTaskLimit += 20; void render(); },
         moreResponses: () => { ui.tokenResponseLimit += 40; void render(); },
       }));
     } catch {
-      if (revision === renderRevision) content.replaceChildren(h('p', { class: 'empty' }, 'Не удалось прочитать статистику токенов.'));
+      if (revision === renderRevision) content.replaceChildren(h('p', { class: 'empty', role: 'status' }, 'Не удалось прочитать статистику токенов.'),
+        h('button', { onclick: () => void refresh() }, 'Повторить'));
+    } finally {
+      content.setAttribute('aria-busy', 'false');
     }
   }
   if (ui.tab === 'heatmap') main.append(...heatmap());
   if (ui.tab === 'journal') main.append(...journal());
   if (ui.tab === 'settings') main.append(...settingsTab());
+  for (const table of main.querySelectorAll('table')) {
+    table.querySelectorAll('thead th').forEach((cell) => cell.setAttribute('scope', 'col'));
+    if (table.parentElement?.classList.contains('table-scroll')) continue;
+    const label = table.closest('.panel')?.querySelector('h2')?.textContent ?? 'Таблица';
+    const region = h('div', { class: 'table-scroll', role: 'region', 'aria-label': label, tabIndex: 0 });
+    table.replaceWith(region);
+    region.append(table);
+  }
+  main.scrollTop = scrollTop;
+  if (active && document.activeElement === document.body) {
+    main.querySelector<HTMLElement>(`[data-focus="${CSS.escape(active)}"]`)?.focus({ preventScroll: true });
+  }
 }
 
 // --- Обзор ---------------------------------------------------------------------------------
@@ -197,11 +268,12 @@ function kpi(label: string, value: string, cls = ''): HTMLElement {
 function exchangeStatus(): HTMLElement | null {
   const lan = view?.lan;
   if (!lan) return null;
-  const last = lan.lastSync === null ? '' : ' · обмен ' + dateTime(lan.lastSync);
+  const last = lan.lastSync === null ? '' : ' · последний обмен ' + dateTime(lan.lastSync);
+  const synced = !lan.error && lan.lastSync !== null && view!.now - lan.lastSync <= 120_000;
   const status = lan.error ?? (lan.lastSync === null
     ? 'Ожидание второго ПК'
-    : view!.now - lan.lastSync > 120_000 ? 'Второй ПК давно не отвечал' : 'История синхронизируется');
-  return h('div', { class: 'notice' }, lan.label + ' ↔ ' + lan.peerLabel + ' · ' + status + last);
+    : synced ? 'История синхронизирована' : 'Второй ПК давно не отвечал');
+  return h('div', { class: `notice ${synced ? 'synced' : !lan.error && lan.lastSync === null ? 'neutral' : ''}` }, lan.label + ' ↔ ' + lan.peerLabel + ' · ' + status + last);
 }
 
 function overview(): Node[] {
@@ -239,9 +311,9 @@ function overview(): Node[] {
       },
     ),
     h('span', { class: 'spacer' }),
-    h('button', { onclick: () => void api.exportData(ui.provider, 'snapshots', 'csv', ui.kind, ui.mode) }, 'Снимки CSV'),
-    h('button', { onclick: () => void api.exportData(ui.provider, 'days', 'csv', ui.kind, ui.mode) }, 'Дни CSV'),
-    h('button', { onclick: () => void api.exportData(ui.provider, 'models', 'json', ui.kind, ui.mode) }, 'Активность JSON'),
+    exportButton('Снимки CSV за 62 дня', 'snapshots', 'csv'),
+    exportButton('Дни CSV', 'days', 'csv'),
+    exportButton('Активность JSON', 'models', 'json'),
   );
   const t = s.timeLeft;
   const kpis = h(
@@ -403,7 +475,7 @@ function models(): Node[] {
     h('div', { class: 'panel' },
       h('div', { class: 'row-inline' },
         h('h2', {}, 'Последние задачи'),
-        h('button', { onclick: () => void api.exportData(ui.provider, 'tasks', 'csv', ui.kind, ui.mode) }, 'Экспорт периода CSV')),
+        exportButton('Экспорт задач CSV', 'tasks', 'csv')),
       seg([['all', 'Все'], ['local', 'Локальные'], ['cloud', 'Облачные']], ui.taskSource, (source) => {
         ui.taskSource = source;
         void render();
@@ -475,7 +547,7 @@ function heatmap(): Node[] {
       { class: 'panel' },
       h('h2', {}, 'Эффективность по часам'),
       h('p', { class: 'hint' }, 'Процент на час работы в корзине «день недели × час» (часы в поясе расписания). Ячейки с работой меньше 10 минут не показываются. Тёплые цвета — тяжёлые часы.'),
-      grid,
+      h('div', { class: 'heat-scroll', role: 'region', 'aria-label': 'Карта по дням недели и часам', tabIndex: 0 }, grid),
       h('div', { class: 'legend' }, h('span', {}, h('i', { style: `background:${heatColor(0)}` }), 'мало'), h('span', {}, h('i', { style: `background:${heatColor(0.5)}` }), 'средне'), h('span', {}, h('i', { style: `background:${heatColor(1)}` }), 'много')),
     ),
   ];
@@ -484,15 +556,27 @@ function heatmap(): Node[] {
 // --- Журнал --------------------------------------------------------------------------------
 
 function journal(): Node[] {
-  const input = h('input', { placeholder: 'Например: лимиты подняли, новая модель, поездка', style: 'flex:1;min-width:260px' });
+  const input = h('input', { value: noteDraft, placeholder: 'Например, сменил рабочий график', class: 'note-input',
+    'aria-label': 'Текст пометки', dataset: { focus: 'note' }, oninput: () => { noteDraft = input.value; submit.disabled = !noteDraft.trim(); } });
+  const submit = h('button', { class: 'primary', type: 'submit', disabled: !noteDraft.trim() }, 'Добавить');
   const add = async () => {
-    if (!input.value.trim()) return;
-    await api.addNote(input.value.trim(), ui.provider);
-    input.value = '';
-    notes = await api.listNotes();
-    await render();
+    const text = input.value.trim();
+    if (!text || submit.disabled) return;
+    submit.disabled = true;
+    input.readOnly = true;
+    try {
+      await api.addNote(text, ui.provider);
+      noteDraft = '';
+      input.value = '';
+      if (ui.tab === 'journal') await refresh();
+      showFeedback('Пометка добавлена.', 'success');
+    } catch (error) {
+      showFeedback(`Пометку не удалось добавить. ${statusMessage(error)}`, 'error');
+    } finally {
+      submit.disabled = !noteDraft.trim();
+      input.readOnly = false;
+    }
   };
-  input.addEventListener('keydown', (e) => e.key === 'Enter' && void add());
   return [
     h(
       'div',
@@ -511,7 +595,7 @@ function journal(): Node[] {
       'div',
       { class: 'panel' },
       h('h2', {}, 'Пометки'),
-      h('div', { class: 'row-inline', style: 'margin-bottom:8px' }, input, h('button', { class: 'primary', onclick: () => void add() }, 'Добавить')),
+      h('form', { class: 'row-inline', style: 'margin-bottom:8px', onsubmit: (event: SubmitEvent) => { event.preventDefault(); void add(); } }, input, submit),
       notes.length
         ? h(
             'div',
@@ -521,8 +605,25 @@ function journal(): Node[] {
                 'div',
                 { class: 'note-item' },
                 h('span', { class: 'when' }, dateTime(n.ts)),
-                h('span', { style: 'flex:1' }, n.text),
-                h('button', { title: 'Удалить', onclick: async () => (await api.deleteNote(n.id), (notes = await api.listNotes()), render()) }, '✕'),
+                h('span', { class: 'note-text' }, n.text),
+                h('button', { title: 'Удалить пометку', 'aria-label': `Удалить пометку от ${dateTime(n.ts)}`, onclick: (event: MouseEvent) => {
+                  const button = event.currentTarget as HTMLButtonElement;
+                  const cancel = h('button', { onclick: () => { cancel.remove(); confirm.remove(); button.hidden = false; button.focus(); } }, 'Отмена');
+                  const confirm = h('button', { class: 'danger', onclick: async () => {
+                    confirm.disabled = true;
+                    try {
+                      await api.deleteNote(n.id);
+                      if (ui.tab === 'journal') await refresh();
+                      showFeedback('Пометка удалена.', 'success');
+                    } catch (error) {
+                      showFeedback(`Пометку не удалось удалить. ${statusMessage(error)}`, 'error');
+                      confirm.disabled = false;
+                    }
+                  } }, 'Удалить');
+                  button.hidden = true;
+                  button.after(confirm, cancel);
+                  cancel.focus();
+                } }, '✕'),
               ),
             ),
           )
@@ -548,23 +649,23 @@ function settingsTab(): Node[] {
   const sched = structuredClone(schedule);
 
   const num = (value: number | null, step = '1', min?: string, max?: string) => h('input', { type: 'number', value: value === null ? '' : String(value), step, min, max, style: 'width:90px' });
-  const reserve = num(Math.round(s.reserve * 100), '1', '0', '50');
-  const dev = num(s.deviationPct, '0.5', '0', '50');
-  const low = num(s.lowAvailablePct, '0.5', '0', '50');
-  const manualK = num(s.manualK, '0.01', '0');
-  const poll = num(s.pollIntervalSec, '5', '15');
+  const reserve = num(Number((s.reserve * 100).toFixed(6)), 'any', '0', '50');
+  const dev = num(s.deviationPct, 'any', '0', '50');
+  const low = num(s.lowAvailablePct, 'any', '0', '50');
+  const manualK = num(s.manualK, 'any', '0');
+  const poll = num(s.pollIntervalSec, '1', '15');
   const pause = num(s.pauseThresholdMin, '1', '1');
-  const retention = num(s.rawRetentionDays, '10', '7');
+  const retention = num(s.rawRetentionDays, '1', '7');
   const check = (v: boolean) => h('input', { type: 'checkbox', checked: v });
   const peakOn = check(s.peak.enabled);
   const peakStart = h('input', { type: 'time', value: s.peak.start });
-  const peakEnd = h('input', { type: 'time', value: s.peak.end });
+  const peakEnd = h('input', { type: 'time', value: s.peak.end, 'aria-label': 'Окончание пиковых часов' });
   const tz = h('input', { value: sched.tz, style: 'width:120px' });
   const notif = check(s.notifications);
   const autostart = check(s.startWithWindows);
   const volume = h('input', { type: 'range', min: '0', max: '1', step: '0.05', value: String(s.sounds.volume) });
   const muted = check(s.sounds.muted);
-  const remind = num(s.signals.reminderMinutes, '5', '0');
+  const remind = num(s.signals.reminderMinutes, '1', '0');
   const rearm = num(s.signals.rearmMinutes, '1', '0');
   const opacity = h('input', { type: 'range', min: '0.4', max: '1', step: '0.02', value: String(s.widget.opacity) });
   const clickThrough = check(s.widget.clickThrough);
@@ -573,21 +674,36 @@ function settingsTab(): Node[] {
   const days = Array.from({ length: 7 }, (_, i) => {
     const wd = i + 1;
     const blocks = sched.blocks.filter((b) => b.weekday === wd).sort((a, b) => (a.start < b.start ? -1 : 1));
-    return {
+    const day = {
       wd,
       on: check(blocks.length > 0),
       b: [0, 1].map((k) => ({
-        start: h('input', { type: 'time', value: blocks[k]?.start ?? (k === 0 ? '10:00' : '15:00') }),
-        end: h('input', { type: 'time', value: blocks[k]?.end ?? (k === 0 ? '14:00' : '19:00') }),
-        weight: h('input', { type: 'number', step: '0.1', min: '0', value: String(blocks[k]?.weight ?? 1), style: 'width:60px' }),
+        on: check(blocks.length === 0 || !!blocks[k]),
+        start: h('input', { type: 'time', value: blocks[k]?.start ?? (k === 0 ? '10:00' : '15:00'), 'aria-label': `${WEEKDAYS[i]}: начало блока ${k + 1}` }),
+        end: h('input', { type: 'time', value: blocks[k]?.end ?? (k === 0 ? '14:00' : '19:00'), 'aria-label': `${WEEKDAYS[i]}: конец блока ${k + 1}` }),
+        weight: h('input', { type: 'number', step: 'any', min: '0', value: String(blocks[k]?.weight ?? 1), style: 'width:65px', 'aria-label': `${WEEKDAYS[i]}: вес блока ${k + 1}` }),
       })),
+      extra: blocks.slice(2),
     };
+    const sync = () => day.b.forEach((b) => {
+      b.on.disabled = !day.on.checked;
+      b.start.disabled = b.end.disabled = b.weight.disabled = !day.on.checked || !b.on.checked;
+    });
+    day.on.onchange = sync;
+    day.b.forEach((b, k) => {
+      b.on.setAttribute('aria-label', `${WEEKDAYS[i]}: учитывать блок ${k + 1}`);
+      b.on.onchange = sync;
+    });
+    sync();
+    return day;
   });
   const scheduleTable = h(
     'table',
     {},
     h('thead', {}, h('tr', {}, h('th', {}, 'День'), h('th', {}, 'Утро (с — по, вес)'), h('th', {}, 'Вечер (с — по, вес)'))),
-    h('tbody', {}, ...days.map((d) => h('tr', {}, h('td', {}, h('label', { class: 'row-inline' }, d.on, WEEKDAYS[d.wd - 1])), ...d.b.map((b) => h('td', {}, h('div', { class: 'row-inline' }, b.start, '—', b.end, b.weight)))))),
+    h('tbody', {}, ...days.map((d) => h('tr', {}, h('th', { scope: 'row' }, h('label', { class: 'row-inline' }, d.on, WEEKDAYS[d.wd - 1]),
+      d.extra.length ? h('span', { class: 'small' }, `Ещё блоков: ${d.extra.length}`) : null),
+      ...d.b.map((b) => h('td', {}, h('div', { class: 'row-inline' }, b.on, b.start, '—', b.end, b.weight)))))),
   );
   // исключения
   const exList = h('div');
@@ -596,39 +712,72 @@ function settingsTab(): Node[] {
     sched.exceptions.sort((a, b) => (a.date < b.date ? -1 : 1));
     if (!sched.exceptions.length) exList.append(h('div', { class: 'empty' }, 'Исключений нет.'));
     sched.exceptions.forEach((e, i) =>
-      exList.append(h('div', { class: 'row-inline' }, `${e.date} — ${e.type === 'off' ? 'выходной' : 'рабочий день'}`, h('button', { onclick: () => (sched.exceptions.splice(i, 1), drawEx()) }, '✕'))),
+      exList.append(h('div', { class: 'row-inline' }, `${e.date} — ${e.type === 'off' ? 'выходной' : 'рабочий день'}`, h('button', { 'aria-label': `Удалить исключение ${e.date}`, onclick: () => (sched.exceptions.splice(i, 1), drawEx()) }, '✕'))),
     );
   };
   drawEx();
-  const exDate = h('input', { type: 'date' });
-  const exType = h('select', {}, h('option', { value: 'off' }, 'выходной'), h('option', { value: 'work' }, 'рабочий день'));
+  const exDate = h('input', { type: 'date', 'aria-label': 'Дата исключения' });
+  const exType = h('select', { 'aria-label': 'Тип исключения' }, h('option', { value: 'off' }, 'выходной'), h('option', { value: 'work' }, 'рабочий день'));
 
   // сигналы и звуки
   const sigRows = SIGNAL_KINDS.map((k: SignalKind) => {
     const on = check(s.signals.enabled[k]);
-    const sel = h('select', {}, ...(Object.keys(SOUND_LABELS) as SoundId[]).map((id) => h('option', { value: id, selected: s.sounds.perKind[k].sound === id }, SOUND_LABELS[id])));
+    on.setAttribute('aria-label', `Включить сигнал: ${SIGNAL_META[k].label}`);
+    const sel = h('select', { 'aria-label': `Звук: ${SIGNAL_META[k].label}` }, ...(Object.keys(SOUND_LABELS) as SoundId[]).map((id) => h('option', { value: id, selected: s.sounds.perKind[k].sound === id }, SOUND_LABELS[id])));
     const file = h('span', { class: 'small' }, s.sounds.perKind[k].file ?? '');
     const state = { file: s.sounds.perKind[k].file as string | undefined };
     const pick = h('button', { onclick: async () => {
-      const f = await api.pickSoundFile();
-      if (f) {
-        state.file = f;
-        file.textContent = f;
-      }
+      try {
+        const f = await api.pickSoundFile();
+        if (f) {
+          state.file = f;
+          file.textContent = f;
+        }
+      } catch (error) { showFeedback(statusMessage(error), 'error'); }
     } }, 'Свой файл…');
     const reset = h('button', { onclick: () => ((state.file = undefined), (file.textContent = '')) }, 'Сбросить');
-    const test = h('button', { onclick: async () => {
-      // Проверка звука использует сохранённые настройки, поэтому сначала сохраняем выбор этой строки.
-      await api.updateSettings({ sounds: { perKind: { [k]: { sound: sel.value, file: state.file } } } });
-      await api.testSound(k);
-    } }, '▶');
+    const test = h('button', { 'aria-label': `Прослушать сигнал: ${SIGNAL_META[k].label}`, onclick: () => {
+      void api.testSound(k, { sound: sel.value as SoundId, file: state.file }, Number(volume.value))
+        .catch((error) => showFeedback(statusMessage(error), 'error'));
+    } }, 'Прослушать');
     return { k, on, sel, state, row: h('tr', {}, h('td', {}, on), h('td', {}, `${SIGNAL_META[k].label}`, h('div', { class: 'small' }, { exceeded: 'превышение', warning: 'предупреждение', quiet: 'тихий', info: 'информация' }[SIGNAL_META[k].severity])), h('td', {}, sel), h('td', {}, h('div', { class: 'row-inline' }, pick, reset, test), file)) };
   });
 
-  // Прокси: что используется сейчас, перекрытие ключом запуска и проверка связи.
   const save = h('button', { class: 'primary', dataset: { testid: 'save' } }, 'Сохранить настройки');
-  const status = h('span', { class: 'small' });
+  const status = h('span', { class: 'status', role: 'status' });
+  let saving = false;
   const doSave = async () => {
+    for (const input of main.querySelectorAll<HTMLInputElement>('input[type=number], input[type=time]')) {
+      if (input.disabled) continue;
+      if (!input.reportValidity() || input !== manualK && input.value === '') {
+        input.focus();
+        throw new Error('Проверьте выделенное поле.');
+      }
+    }
+    const zone = tz.value.trim();
+    try {
+      const fixed = parseFixedOffset(zone);
+      if (fixed === null) new Intl.DateTimeFormat('ru-RU', { timeZone: zone });
+      else if (Math.abs(fixed) >= 24 * 60) throw new Error();
+    } catch {
+      tz.focus();
+      throw new Error('Укажите часовой пояс в формате UTC+3 или Europe/Moscow.');
+    }
+    const blocks = days.flatMap((d) => {
+      if (!d.on.checked) return [];
+      const blocks = d.b.filter((b) => b.on.checked).map((b) => {
+        if (b.end.value <= b.start.value) {
+          b.end.focus();
+          throw new Error(`${WEEKDAYS[d.wd - 1]}: конец рабочего блока должен быть позже начала.`);
+        }
+        return { weekday: d.wd, start: b.start.value, end: b.end.value, weight: Number(b.weight.value) };
+      });
+      const ordered = [...blocks, ...d.extra].sort((a, b) => a.start.localeCompare(b.start));
+      if (ordered.some((block, i) => i > 0 && block.start < ordered[i - 1].end)) {
+        throw new Error(`${WEEKDAYS[d.wd - 1]}: рабочие блоки пересекаются.`);
+      }
+      return ordered;
+    });
     const perKind: Record<string, { sound: SoundId; file?: string }> = {};
     const enabled: Record<string, boolean> = {};
     for (const r of sigRows) {
@@ -650,22 +799,32 @@ function settingsTab(): Node[] {
       sounds: { volume: Number(volume.value), muted: muted.checked, perKind },
       signals: { enabled, reminderMinutes: Number(remind.value), rearmMinutes: Number(rearm.value) },
       widget: { opacity: Number(opacity.value), clickThrough: clickThrough.checked },
-    });
-    const blocks = days.flatMap((d) =>
-      d.on.checked ? d.b.map((b) => ({ weekday: d.wd, start: b.start.value, end: b.end.value, weight: Number(b.weight.value) })) : [],
-    );
-    await api.setSchedule({ tz: tz.value.trim() || 'UTC+3', blocks, exceptions: sched.exceptions });
-    status.textContent = 'Сохранено';
-    await refresh();
+    }, { tz: zone, blocks, exceptions: sched.exceptions });
+    schedule = { tz: zone, blocks, exceptions: sched.exceptions };
+    status.className = 'status success';
+    status.textContent = 'Настройки сохранены.';
   };
   save.addEventListener('click', () => {
-    status.textContent = '';
-    doSave().catch((err) => {
-      status.textContent = `Не сохранено: ${(err as Error).message.replace(/^Error invoking remote method '[^']+': (\w+Error: )?/, '')}`;
+    if (saving) return;
+    saving = true;
+    save.disabled = true;
+    status.className = 'status';
+    status.textContent = 'Сохраняем…';
+    void doSave().catch((err) => {
+      status.className = 'status error';
+      status.textContent = `Настройки не сохранены. ${statusMessage(err)}`;
+    }).finally(() => {
+      saving = false;
+      save.disabled = false;
     });
   });
 
-  const f = (label: string, ...ctl: Array<Node | string>) => [h('label', {}, label), h('div', { class: 'row-inline' }, ...ctl)];
+  let field = 0;
+  const f = (label: string, ...ctl: Array<Node | string>) => {
+    const id = `settings-field-${++field}`;
+    if (ctl[0] instanceof HTMLElement) ctl[0].id = id;
+    return [h('label', { htmlFor: id }, label), h('div', { class: 'row-inline' }, ...ctl)];
+  };
   return [
     h('div', { class: 'panel' }, h('h2', {}, 'Бюджет'), h('div', { class: 'form-grid' },
       ...f('Резерв недельного лимита, %', reserve, h('span', { class: 'small' }, 'всегда включён')),
@@ -682,7 +841,7 @@ function settingsTab(): Node[] {
       ...f(`Пик в поясе ${s.peak.tz}`, peakStart, '—', peakEnd, h('span', { class: 'small' }, 'пересчёт в ваш пояс и переход на зимнее время — автоматически')),
     )),
     h('div', { class: 'panel' }, h('h2', {}, 'Сигналы и звуки'), h('p', { class: 'hint' }, 'Звуки звучат в любое время, включая обед и часы вне рабочих окон. Каждый сигнал срабатывает один раз за пересечение порога; в режиме «Отпуск» и при устаревших данных сигналов нет.'),
-      h('table', {}, h('thead', {}, h('tr', {}, h('th', {}), h('th', {}, 'Событие'), h('th', {}, 'Звук'), h('th', {}, 'Файл'))), h('tbody', {}, ...sigRows.map((r) => r.row))),
+      h('table', { class: 'settings-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Вкл.'), h('th', {}, 'Событие'), h('th', {}, 'Звук'), h('th', {}, 'Файл'))), h('tbody', {}, ...sigRows.map((r) => r.row))),
       h('div', { class: 'form-grid', style: 'margin-top:10px' },
         ...f('Громкость', volume), ...f('Без звука', muted), ...f('Напоминание, мин (0 — нет)', remind), ...f('Повторное взведение, мин', rearm), ...f('Системные уведомления Windows', notif))),
     h('div', { class: 'panel' }, h('h2', {}, 'Данные Codex'), h('div', { class: 'form-grid' },
@@ -692,7 +851,7 @@ function settingsTab(): Node[] {
     )),
     h('div', { class: 'panel' }, h('h2', {}, 'Виджет'), h('div', { class: 'form-grid' },
       ...f('Прозрачность', opacity), ...f('Пропускать клики', clickThrough), ...f('Запускать вместе с Windows', autostart),
-      ...f('Данные программы', h('button', { dataset: { testid: 'open-data' }, onclick: () => void api.openDataFolder() }, 'Открыть папку данных'), h('span', { class: 'small' }, 'настройки и история')))),
+      ...f('Данные программы', h('button', { dataset: { testid: 'open-data' }, onclick: () => void api.openDataFolder().catch((error) => showFeedback(statusMessage(error), 'error')) }, 'Открыть папку данных'), h('span', { class: 'small' }, 'настройки и история')))),
     h('div', { class: 'row-inline' }, save, status),
   ];
 }
@@ -701,10 +860,17 @@ function settingsTab(): Node[] {
 
 api.onState((s) => {
   view = s;
-  // Данные обновляются раз в минуту; страницу настроек не трогаем, чтобы не сбросить правку.
-  if (ui.tab !== 'settings') void refresh();
-  else renderHeader();
+  renderHeader();
+  if (ui.tab === 'settings') return;
+  if (main.contains(document.activeElement) && document.activeElement !== main) pendingUpdate = true;
+  else void refresh();
 });
+main.addEventListener('focusout', () => queueMicrotask(() => {
+  if (pendingUpdate && !main.contains(document.activeElement) && ui.tab !== 'settings') {
+    pendingUpdate = false;
+    if (!refreshing) void refresh();
+  }
+}));
 function navigate(target: string): void {
   const tab = target as Tab;
   if (tab !== ui.tab && TABS.some(([id]) => id === tab)) go(tab);

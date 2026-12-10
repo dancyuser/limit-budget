@@ -26,7 +26,8 @@ export function barChart(bars: Bar[], o: BarChartOptions = {}): SVGSVGElement {
   const color = o.color ?? '#5b9cf5';
   const neg = o.negativeColor ?? '#e85050';
   const decimals = o.decimals ?? 1;
-  const root = svg('svg', { viewBox: `0 0 ${width} ${height}`, width: '100%', height, role: 'img' });
+  const summary = bars.map((bar) => `${bar.label} — ${bar.value.toFixed(decimals)}${o.unit ?? ''}`).join('; ');
+  const root = svg('svg', { viewBox: `0 0 ${width} ${height}`, width: '100%', height, role: 'img', 'aria-label': summary || 'Нет данных за период' });
   if (!bars.length) {
     root.append(svg('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, 'нет данных за период'));
     return root;
@@ -75,9 +76,9 @@ export function heatColor(t: number): string {
   const c = Math.min(1, Math.max(0, t));
   const stops: Array<[number, number, number]> = [
     [38, 70, 110],
-    [78, 200, 130],
-    [240, 168, 60],
-    [232, 80, 80],
+    [42, 102, 73],
+    [129, 81, 11],
+    [153, 49, 47],
   ];
   const pos = c * (stops.length - 1);
   const i = Math.min(stops.length - 2, Math.floor(pos));

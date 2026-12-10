@@ -565,9 +565,16 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     this.refresh();
   }
 
-  updateSettings(patch: unknown): AppSettings {
-    this.settings = mergeSettings(this.settings, patch);
-    this.store.saveSettings(this.settings);
+  updateSettings(patch: unknown, schedule?: Schedule): AppSettings {
+    const settings = mergeSettings(this.settings, patch);
+    if (schedule) {
+      toZoned(this.clock(), schedule.tz);
+      this.store.saveSchedule(schedule, settings);
+      this.schedule = schedule;
+    } else {
+      this.store.saveSettings(settings);
+    }
+    this.settings = settings;
     for (const rt of this.rt.values()) {
       rt.engine.config = this.settings.signals;
       rt.lastKAt = 0;

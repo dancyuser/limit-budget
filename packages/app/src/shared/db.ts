@@ -353,7 +353,8 @@ export class Store {
 
   loadSchedule(): Schedule {
     const rows = this.db.prepare('SELECT weekday, start, "end", weight, tz FROM schedule ORDER BY weekday, start').all() as Row[];
-    if (rows.length === 0) return defaultSchedule();
+    const tz = rows.length ? String(rows[0].tz) : this.getMeta('scheduleTz');
+    if (tz === null) return defaultSchedule();
     const blocks: ScheduleBlock[] = rows.map((r) => ({
       weekday: num(r.weekday),
       start: String(r.start),
@@ -364,16 +365,18 @@ export class Store {
       date: String(r.date),
       type: r.type as 'off' | 'work',
     }));
-    return { tz: String(rows[0].tz), blocks, exceptions };
+    return { tz, blocks, exceptions };
   }
 
-  saveSchedule(s: Schedule): void {
+  saveSchedule(s: Schedule, settings?: AppSettings): void {
     this.tx(() => {
       this.db.exec('DELETE FROM schedule; DELETE FROM schedule_exception;');
       const ins = this.db.prepare('INSERT INTO schedule (weekday, start, "end", weight, tz) VALUES (?,?,?,?,?)');
       for (const b of s.blocks) ins.run(b.weekday, b.start, b.end, b.weight, s.tz);
       const exc = this.db.prepare('INSERT INTO schedule_exception (date, type) VALUES (?,?)');
       for (const e of s.exceptions) exc.run(e.date, e.type);
+      this.setMeta('scheduleTz', s.tz);
+      if (settings) this.saveSettings(settings);
     });
   }
 

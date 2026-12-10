@@ -40,6 +40,7 @@ import { daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv, tokensCsv } 
 import { tokenKeyPattern } from '../shared/tokenUsage.js';
 import { NetworkError } from '../shared/errors.js';
 import type { SignalPayload } from '../shared/ipc.js';
+import type { SoundChoice } from '../shared/settings.js';
 import { UsageService, type ViewState } from '../shared/service.js';
 import { LanHistory, LanSync, loadLanConfig, type LanStatus } from '../shared/lanSync.js';
 import { gaugePng } from './icon.js';
@@ -94,6 +95,7 @@ function log(msg: string): void {
 
 /** Автозапуск: из установленного приложения — как есть, из исходников — через electron.exe с путём к приложению. */
 function applyAutostart(openAtLogin: boolean): void {
+  if (DEMO) return;
   if (app.isPackaged) app.setLoginItemSettings({ openAtLogin });
   else app.setLoginItemSettings({ openAtLogin, path: process.execPath, args: [app.getAppPath()] });
 }
@@ -233,9 +235,9 @@ function openDashboard(tab?: string): void {
   dashboard = new BrowserWindow({
     width: 1080,
     height: 760,
-    minWidth: 760,
-    minHeight: 520,
-    title: 'Виджет лимитов — дашборд',
+    minWidth: 530,
+    minHeight: 420,
+    title: 'Лимиты Codex',
     autoHideMenuBar: true,
     backgroundColor: '#14161b',
     webPreferences: { preload: preloadPath, contextIsolation: true, sandbox: true, additionalArguments: DEMO ? ['--demo'] : [] },
@@ -360,8 +362,8 @@ function registerIpc(): void {
   ipcMain.handle('state:get', () => service.getViewState());
   ipcMain.handle('poll:refresh', () => service.pollNow());
   ipcMain.handle('settings:get', () => service.settings);
-  ipcMain.handle('settings:update', (_e, patch) => {
-    const next = service.updateSettings(patch);
+  ipcMain.handle('settings:update', (_e, patch, schedule?: Schedule) => {
+    const next = service.updateSettings(patch, schedule);
     widget?.setOpacity(next.widget.opacity);
     widget?.setAlwaysOnTop(next.widget.alwaysOnTop, 'screen-saver');
     widget?.setIgnoreMouseEvents(next.widget.clickThrough, { forward: true });
@@ -388,8 +390,11 @@ function registerIpc(): void {
   ipcMain.handle('notes:delete', (_e, id: number) => store.deleteNote(id));
   ipcMain.handle('anomalies:list', () => service.anomalies());
   ipcMain.handle('dashboard:open', (_e, tab?: string) => openDashboard(tab));
-  ipcMain.handle('data:open', async () => void (await shell.openPath(app.getPath('userData'))));
-  ipcMain.handle('sound:test', (_e, kind: string) => {
+  ipcMain.handle('data:open', async () => {
+    const error = await shell.openPath(app.getPath('userData'));
+    if (error) throw new Error(error);
+  });
+  ipcMain.handle('sound:test', (_e, kind: string, sound: SoundChoice, volume: number) => {
     const event: SignalEvent = {
       kind: kind as SignalEvent['kind'],
       severity: kind === 'limit-exceeded' ? 'exceeded' : kind === 'over-trajectory' || kind === 'window-ends-early' || kind === 'low-available' ? 'warning' : 'quiet',
@@ -397,14 +402,17 @@ function registerIpc(): void {
       message: 'Проверка звука',
       reminder: false,
     };
-    widget?.webContents.send('signal', { ...payloadFor('chatgpt', event), muted: false });
+    if (!widget) throw new Error('Окно виджета недоступно.');
+    widget.webContents.send('signal', { provider: 'chatgpt', event, sound, volume, muted: false } satisfies SignalPayload);
   });
   ipcMain.handle('sound:pick', async () => {
-    const r = await dialog.showOpenDialog({ title: 'Звуковой файл', filters: [{ name: 'Звук', extensions: ['wav', 'mp3', 'ogg'] }], properties: ['openFile'] });
+    const options = { title: 'Звуковой файл', filters: [{ name: 'Звук', extensions: ['wav', 'mp3', 'ogg'] }], properties: ['openFile' as const] };
+    const r = dashboard ? await dialog.showOpenDialog(dashboard, options) : await dialog.showOpenDialog(options);
     return r.canceled ? null : r.filePaths[0];
   });
   ipcMain.handle('export:data', async (_e, p: ProviderId, what: 'snapshots' | 'days' | 'models' | 'tasks' | 'tokens', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode) => {
-    const r = await dialog.showSaveDialog({ title: 'Экспорт', defaultPath: `limits-${p}-${what}.${format}` });
+    const options = { title: 'Экспорт', defaultPath: `limits-codex-${what}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] };
+    const r = dashboard ? await dialog.showSaveDialog(dashboard, options) : await dialog.showSaveDialog(options);
     if (r.canceled || !r.filePath) return null;
     const now = Date.now();
     let text: string;
@@ -426,7 +434,7 @@ function registerIpc(): void {
         text = format === 'json' ? JSON.stringify(data, null, 2) : what === 'days' ? daysCsv(stats) : modelsCsv(stats);
       }
     }
-    writeFileSync(r.filePath, '﻿' + text, 'utf8');
+    writeFileSync(r.filePath, format === 'csv' ? '\uFEFF' + text : text, 'utf8');
     return r.filePath;
   });
 
@@ -524,6 +532,13 @@ async function runSmoke(): Promise<void> {
       if (recovered.hasError) throw new Error('Данные не обновились после восстановления связи');
       report.afterRefresh = recovered;
     }
+    const tokenTime = service.getViewState().now - 60_000;
+    const baseResponse = { rootKey: 'a'.repeat(64), turnKey: null, model: 'codex-demo', effort: 'high', source: 'record' as const,
+      input: 250_000_000, cached: 220_000_000, cacheWrite: 0, output: 300_000, reasoning: 120_000, ts: tokenTime };
+    store.tokens.ingest([
+      { ...baseResponse, key: 'b'.repeat(64), threadKey: 'c'.repeat(64), client: 'desktop', agent: 'main' },
+      { ...baseResponse, key: 'd'.repeat(64), threadKey: 'e'.repeat(64), client: 'cli', agent: 'subagent', cacheWrite: null },
+    ], 'smoke', 'smoke-v1');
     openDashboard();
     for (const tab of ['overview', 'models', 'tokens', 'heatmap', 'journal', 'settings']) {
       if (!(await waitFor(dashboard, `[data-tab=${tab}]`))) throw new Error(`Не открылась вкладка ${tab}`);
@@ -535,8 +550,53 @@ async function runSmoke(): Promise<void> {
         const tasks = String(await exec(dashboard, 'document.querySelector("main").innerText'));
         if (!tasks.includes('ChatGPT Desktop') || !tasks.includes('Codex CLI')) throw new Error('В таблице не видны оба клиента Codex');
       }
+      if (tab === 'tokens') {
+        const task = 'main button[data-focus^="task-"]';
+        if (!(await waitFor(dashboard, task))) throw new Error('В сводке нет тестовой задачи');
+        await exec(dashboard, `document.querySelector(${JSON.stringify(task)}).click()`);
+        if (!(await waitFor(dashboard, '#token-details:focus')) ||
+          !(await exec(dashboard, 'document.querySelector("#token-details").innerText.includes("Субагент")'))) {
+          throw new Error('Детали задачи или фокус недоступны');
+        }
+        await exec(dashboard, 'document.querySelector("#token-details button").click()');
+        if (!(await waitFor(dashboard, `${task}:focus[aria-expanded=false]`))) throw new Error('Фокус не вернулся к закрытой задаче');
+        step('детали задачи, субагент и возврат фокуса');
+      }
+      if (tab === 'journal') {
+        await exec(dashboard, `(() => { const field = document.querySelector('.note-input'); field.focus(); field.value = 'QA draft'; field.dispatchEvent(new Event('input')); })()`);
+        service.refresh();
+        await wait(250);
+        if (!(await exec(dashboard, `document.querySelector('.note-input:focus')?.value === 'QA draft'`))) throw new Error('Обновление сбросило черновик');
+        await exec(dashboard, 'document.querySelector("main form").requestSubmit()');
+        if (!(await waitFor(dashboard, '.note-item .note-text'))) throw new Error('Пометка не добавилась');
+        await exec(dashboard, 'document.querySelector(".note-item button").click()');
+        if (!(await waitFor(dashboard, '.note-item button.danger'))) throw new Error('Удаление не требует подтверждения');
+        await exec(dashboard, 'document.querySelector(".note-item button.danger").click()');
+        if (!(await waitFor(dashboard, 'main .status.success')) || service.notes().length) throw new Error('Пометка не удалилась');
+        step('черновик журнала, добавление и подтверждение удаления');
+      }
       await shot(dashboard, `03-dashboard-${tab}`);
     }
+    const before = service.settings;
+    await exec(dashboard, `(() => { const sound = document.querySelector('.settings-table select'); sound.value = 'tick'; sound.closest('tr').querySelector('[aria-label^="Прослушать"]').click(); })()`);
+    await wait(200);
+    if (service.settings !== before) throw new Error('Предпрослушивание изменило настройки');
+    await exec(dashboard, 'document.querySelector("#settings-field-5").value = "invalid/tz"; document.querySelector("[data-testid=save]").click()');
+    if (!(await waitFor(dashboard, 'main .status.error')) || service.settings !== before) throw new Error('Неверный пояс записал настройки');
+    await exec(dashboard, 'document.querySelector("#settings-field-5").value = "UTC+3"; document.querySelector("[data-testid=save]").click()');
+    if (!(await waitFor(dashboard, 'main .status.success'))) throw new Error('Успешное сохранение не подтверждено');
+    step('проверка звука без записи, проверка и сохранение настроек');
+    dashboard?.setContentSize(530, 620);
+    for (const tab of ['overview', 'models', 'tokens', 'heatmap', 'journal', 'settings']) {
+      await exec(dashboard, `document.querySelector('[data-tab=${tab}]').click()`);
+      const ready = tab === 'tokens' ? 'main .token-panels > .panel' : 'main .panel';
+      if (!(await waitFor(dashboard, ready))) throw new Error(`Не загрузилась узкая вкладка ${tab}`);
+      if (!(await exec(dashboard, 'document.documentElement.scrollWidth <= innerWidth && document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth + 1'))) {
+        throw new Error(`Вкладка ${tab} прокручивает всё окно по горизонтали`);
+      }
+      if (tab === 'tokens') await shot(dashboard, '04-narrow-tokens');
+    }
+    step('шесть вкладок в узком окне');
     // Сигнал: звук играет в окне виджета; проверяем, что весь путь проходит без исключений.
     onSignal('chatgpt', { kind: 'limit-exceeded', severity: 'exceeded', ts: Date.now(), message: 'Проверка (smoke)', reminder: false });
     await wait(800);

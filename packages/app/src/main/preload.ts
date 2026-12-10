@@ -15,7 +15,7 @@ const api: Api = {
   onSignal: (cb) => subscribe('signal', cb),
   onTab: (cb) => subscribe('dashboard:tab', cb),
   getSettings: () => invoke('settings:get'),
-  updateSettings: (patch) => invoke('settings:update', patch),
+  updateSettings: (patch, schedule) => invoke('settings:update', patch, schedule),
   getSchedule: () => invoke('schedule:get'),
   setSchedule: (s) => invoke('schedule:set', s),
   setMode: (m) => invoke('mode:set', m),
@@ -30,7 +30,7 @@ const api: Api = {
   listAnomalies: () => invoke('anomalies:list'),
   openDashboard: (tab) => invoke('dashboard:open', tab),
   openDataFolder: () => invoke('data:open'),
-  testSound: (k) => invoke('sound:test', k),
+  testSound: (k, sound, volume) => invoke('sound:test', k, sound, volume),
   exportData: (p, w, f, per, m) => invoke('export:data', p, w, f, per, m),
   pickSoundFile: () => invoke('sound:pick'),
   widget: {

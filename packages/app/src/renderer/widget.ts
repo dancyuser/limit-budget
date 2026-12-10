@@ -1,7 +1,7 @@
 import type { ProviderView, ViewState } from '../shared/service.js';
 import type { AppSettings } from '../shared/settings.js';
 import { h } from './dom.js';
-import { dateTime, hours, pct, signed, until } from './format.js';
+import { clock, dateTime, hours, pct, signed, until } from './format.js';
 import { playSignal } from './sounds.js';
 
 const api = window.api;
@@ -12,6 +12,7 @@ let settings: AppSettings | null = null;
 let expanded = false;
 let renderPending = false;
 let busy = false; // идёт перетаскивание: перерисовка отложена, иначе потеряется захват указателя
+let actionError = '';
 
 // --- перетаскивание: клик по строке раскрывает карточку, сдвиг мыши двигает окно ------------
 
@@ -28,6 +29,7 @@ function draggable(el: HTMLElement, onClick?: () => void): void {
   el.addEventListener('pointerdown', (e) => {
     if ((e.target as HTMLElement).closest('button, input, select, a, .link')) return;
     if (e.button !== 0) return;
+    suppressClick = false;
     const sx = e.screenX;
     const sy = e.screenY;
     let dragging = false;
@@ -87,9 +89,12 @@ let refreshing = false;
 async function refreshNow(): Promise<void> {
   if (refreshing) return;
   refreshing = true;
+  actionError = '';
   schedule();
   try {
     await api.refresh();
+  } catch {
+    actionError = 'Не удалось обновить данные. Повторите попытку.';
   } finally {
     refreshing = false;
     schedule();
@@ -99,7 +104,7 @@ async function refreshNow(): Promise<void> {
 function refreshButton(label: string): HTMLButtonElement {
   return h(
     'button',
-    { class: refreshing ? 'refresh spin' : 'refresh', title: 'Обновить сейчас', disabled: refreshing, dataset: { testid: 'refresh' }, onclick: (e: Event) => (e.stopPropagation(), void refreshNow()) },
+    { class: refreshing ? 'refresh spin' : 'refresh', title: 'Обновить сейчас', 'aria-label': 'Обновить данные Codex', disabled: refreshing, dataset: { testid: 'refresh' }, onclick: (e: Event) => (e.stopPropagation(), void refreshNow()) },
     refreshing ? '…' : label,
   ) as HTMLButtonElement;
 }
@@ -156,7 +161,12 @@ function compactRow(v: ViewState | null): HTMLElement {
     if (p.status === 'stale' || p.error) row.append(refreshButton('↻'));
   }
   if (v?.peak.now) row.append(h('span', { class: 'badge', title: `Пиковые часы ${v.peak.label ?? ''}` }, '⚡'));
-  row.append(h('span', { class: 'chev' }, expanded ? '▴' : '▾'));
+  row.append(h('button', {
+    class: 'chev', title: expanded ? 'Свернуть виджет' : 'Развернуть виджет',
+    'aria-label': expanded ? 'Свернуть виджет' : 'Развернуть виджет', 'aria-expanded': String(expanded),
+    'aria-controls': expanded ? 'widget-card' : undefined, dataset: { testid: 'toggle-widget' },
+    onclick: () => void toggle(),
+  }, expanded ? '▴' : '▾'));
   return row;
 }
 
@@ -267,7 +277,7 @@ function providerBlock(v: ViewState, p: ProviderView): HTMLElement {
   if (b.mode !== 'vacation' && !b.stale) {
     if (b.available !== null) {
       const why = b.limitedBy === 'week' ? 'ограничено неделей' : 'ограничено самим окном';
-      const when = b.block && !b.block.inBlock ? ` · для блока с ${new Date(b.block.start + 3 * 3_600_000).toISOString().slice(11, 16)}` : '';
+      const when = b.block && !b.block.inBlock ? ` · для блока с ${clock(b.block.start)}` : '';
       row('Доступно сейчас', `${pct(b.available)} окна (${why})${when}`, b.available <= 0 ? 'bad' : b.lowAvailable ? 'warn' : 'ok');
     }
     if (b.dayTarget !== null && b.hoursLeftToday > 0) row('К концу дня', `не выше ${pct(b.dayTarget, 1)} недели`);
@@ -287,8 +297,8 @@ function card(v: ViewState): HTMLElement {
   const modeSeg = h(
     'div',
     { class: 'seg' },
-    h('button', { class: v.mode === 'work' ? 'active' : '', onclick: () => void api.setMode('work') }, 'Работа'),
-    h('button', { class: v.mode === 'vacation' ? 'active' : '', onclick: () => void api.setMode('vacation') }, 'Отпуск'),
+    h('button', { class: v.mode === 'work' ? 'active' : '', 'aria-pressed': String(v.mode === 'work'), onclick: () => void api.setMode('work').catch(handleError) }, 'Работа'),
+    h('button', { class: v.mode === 'vacation' ? 'active' : '', 'aria-pressed': String(v.mode === 'vacation'), onclick: () => void api.setMode('vacation').catch(handleError) }, 'Отпуск'),
   );
   const head = h('div', { class: 'card-head' }, h('span', { class: 'title' }, 'Лимиты', api.isDemo ? h('span', { class: 'chip', style: 'margin-left:6px' }, 'демо') : null), modeSeg);
   draggable(head);
@@ -297,22 +307,31 @@ function card(v: ViewState): HTMLElement {
     'div',
     { class: 'actions' },
     refreshButton('↻'),
-    h('button', { onclick: () => void api.openDashboard() }, 'Дашборд'),
-    h('button', { title: 'Включить или выключить звуки', onclick: () => void api.updateSettings({ sounds: { muted: !muted } }).then((s) => ((settings = s), schedule())) }, muted ? '🔕 Звук выкл' : '🔔 Звук вкл'),
+    h('button', { onclick: () => void api.openDashboard().catch(handleError) }, 'Дашборд'),
+    h('button', { title: 'Включить или выключить звуки', 'aria-label': 'Звуковые сигналы', 'aria-pressed': String(!muted),
+      onclick: () => void api.updateSettings({ sounds: { muted: !muted } }).then((s) => ((settings = s), schedule())).catch(handleError) }, muted ? '🔕 Звук выкл' : '🔔 Звук вкл'),
     h('button', { onclick: () => api.widget.hide(), title: 'Скрыть в трей (вернуть — через значок в трее)' }, 'Скрыть'),
   );
   const blocks = v.providers.filter((p) => p.enabled).map((p) => providerBlock(v, p));
-  return h('div', { class: 'card' }, head, ...blocks, actions);
+  return h('div', { class: 'card', id: 'widget-card' }, head, ...blocks, actions);
 }
 
 // --- отрисовка -----------------------------------------------------------------------------
 
 function render(): void {
   renderPending = false;
+  const controls = [...root.querySelectorAll('button')];
+  const active = controls.find((button) => button === document.activeElement);
   const shell = h('div', { class: 'shell' }, compactRow(view));
   draggable(shell.firstElementChild as HTMLElement, () => void toggle());
   if (expanded && view) shell.append(card(view));
+  if (actionError) shell.append(h('div', { class: 'notice bad', role: 'status' }, actionError));
   root.replaceChildren(shell);
+  if (active) {
+    [...shell.querySelectorAll('button')].find((button) => button.dataset.testid && button.dataset.testid === active.dataset.testid ||
+      button.getAttribute('aria-label') && button.getAttribute('aria-label') === active.getAttribute('aria-label') ||
+      button.textContent === active.textContent)?.focus({ preventScroll: true });
+  }
   api.widget.setSize(372, Math.ceil(shell.getBoundingClientRect().height) + 2);
 }
 
@@ -326,9 +345,17 @@ function schedule(): void {
 }
 
 async function toggle(): Promise<void> {
-  expanded = !expanded;
-  await api.widget.setExpanded(expanded);
-  render();
+  const next = !expanded;
+  try {
+    await api.widget.setExpanded(next);
+    expanded = next;
+    render();
+  } catch { handleError(); }
+}
+
+function handleError(): void {
+  actionError = 'Действие не выполнено. Повторите попытку.';
+  schedule();
 }
 
 window.addEventListener('focusout', () => {
@@ -337,8 +364,7 @@ window.addEventListener('focusout', () => {
 
 api.onState((s) => {
   view = s;
-  void api.getSettings().then((st) => (settings = st));
-  schedule();
+  void api.getSettings().then((st) => { settings = st; schedule(); }).catch(handleError);
 });
 api.onSignal((p) => playSignal(p));
 // Windows сообщил, что сеть вернулась (например, после гибернации): не ждём таймера, опрашиваем сразу.
@@ -349,7 +375,7 @@ void (async () => {
   expanded = settings.widget.expanded;
   view = await api.getState();
   render();
-})();
+})().catch(handleError);
 
 // Относительное время («сброс через…») идёт и между опросами.
 setInterval(() => {
