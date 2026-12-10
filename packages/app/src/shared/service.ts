@@ -639,6 +639,10 @@ export class UsageService extends EventEmitter<ServiceEvents> {
     return [...local, ...cloud].sort((a, b) => taskTime(a) - taskTime(b));
   }
 
+  tokenResponses(from: number, to: number, root?: string) {
+    return this.store.tokens.responses(from, to, this.history?.tokenPeer(), root);
+  }
+
   /** Статистика за период по данным из базы. */
   getStats(provider: ProviderId, kind: PeriodKind, mode: PeriodMode): UsageStats {
     const now = this.clock();

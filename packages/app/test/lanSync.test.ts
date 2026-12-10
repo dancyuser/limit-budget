@@ -5,6 +5,7 @@ import { growthIntervals, type Snapshot } from '@limit-budget/core';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/shared/db.js';
 import { combineAccountSamples, LanHistory, LanSync, type LanConfig } from '../src/shared/lanSync.js';
+import type { TokenResponse } from '../src/shared/tokenUsage.js';
 
 const minute = 60_000;
 
@@ -67,6 +68,11 @@ describe('совместная история квоты', () => {
       a.upsertCloudTasks([cloud]);
       b.upsertCloudTasks([{ ...cloud, updatedAt: ts, status: 'queued' },
         { taskKey: 'f'.repeat(64), updatedAt: ts + 100, status: 'running' }]);
+      const response: TokenResponse = { key: '1'.repeat(64), threadKey: '2'.repeat(64),
+        turnKey: '3'.repeat(64), rootKey: '3'.repeat(64), ts, model: 'gpt-test', effort: null,
+        client: 'desktop', agent: 'main', source: 'record', input: 100, cached: 80, cacheWrite: 0, output: 20, reasoning: 10 };
+      a.tokens.ingest([response], 'a', '1');
+      b.tokens.ingest([response, { ...response, key: '4'.repeat(64), threadKey: '5'.repeat(64), agent: 'subagent' }], 'b', '1');
 
       server.start();
       await sleep(30);
@@ -85,6 +91,10 @@ describe('совместная история квоты', () => {
       expect(b.getTasks('chatgpt', ts, now)).toHaveLength(2);
       expect(a.getCloudTasks(ts, now)).toEqual(b.getCloudTasks(ts, now));
       expect(a.getCloudTasks(ts, now)).toEqual([cloud, { taskKey: 'f'.repeat(64), updatedAt: ts + 100, status: 'running' }]);
+      for (let i = 0; i < 80 && a.tokens.responses(ts, now, histA.tokenPeer()).length < 2; i++) await sleep(50);
+      const tokens = a.tokens.responses(ts, now, histA.tokenPeer());
+      expect(tokens).toEqual(b.tokens.responses(ts, now, histB.tokenPeer()));
+      expect(tokens.map((row) => [row.agent, row.device])).toEqual([['main', 'PC-A'], ['subagent', 'PC-B']]);
 
       client.close();
       b.startTask({ ...run, start: ts + 200, end: ts + minute + 200, turnKey: 'd'.repeat(64) });

@@ -32,10 +32,12 @@ import {
 import { CodexProvider, parseTasks } from '../providers/codex.js';
 import { CodexAppServer } from '../providers/codexAppServer.js';
 import { CLOUD_LAST_READ, CloudTaskPoller } from '../providers/codexCloud.js';
+import { CodexTokenCollector } from '../providers/codexTokenCollector.js';
 import { CodexRolloutSource } from '../providers/codexFiles.js';
 import { codexRolloutFixture } from '../providers/fixtures.js';
 import { Store } from '../shared/db.js';
-import { daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv } from '../shared/export.js';
+import { daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv, tokensCsv } from '../shared/export.js';
+import { summarizeTokens, tokenKeyPattern } from '../shared/tokenUsage.js';
 import { NetworkError } from '../shared/errors.js';
 import type { SignalPayload } from '../shared/ipc.js';
 import { UsageService, type ViewState } from '../shared/service.js';
@@ -70,6 +72,7 @@ let store: Store;
 let service: UsageService;
 let lan: LanSync | undefined;
 let cloud: CloudTaskPoller | undefined;
+let tokenCollector: CodexTokenCollector | undefined;
 let widget: BrowserWindow | null = null;
 let dashboard: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -365,6 +368,11 @@ function registerIpc(): void {
   });
   ipcMain.handle('stats:get', (_e, p: ProviderId, k: PeriodKind, m: PeriodMode) => service.getStats(p, k, m));
   ipcMain.handle('tasks:get', (_e, from: number, to: number) => service.listedTasks(from, to));
+  ipcMain.handle('tokens:overview', (_e, from: number, to: number) => ({
+    ...summarizeTokens(service.tokenResponses(from, to)), status: tokenCollector?.status ?? 'ok',
+  }));
+  ipcMain.handle('tokens:task', (_e, from: number, to: number, key: string) =>
+    typeof key === 'string' && tokenKeyPattern.test(key) ? service.tokenResponses(from, to, key) : []);
   ipcMain.handle('notes:list', () => service.notes());
   ipcMain.handle('notes:add', (_e, text: string, p: ProviderId | null) => service.addNote(text, p));
   ipcMain.handle('notes:delete', (_e, id: number) => store.deleteNote(id));
@@ -385,7 +393,7 @@ function registerIpc(): void {
     const r = await dialog.showOpenDialog({ title: 'Звуковой файл', filters: [{ name: 'Звук', extensions: ['wav', 'mp3', 'ogg'] }], properties: ['openFile'] });
     return r.canceled ? null : r.filePaths[0];
   });
-  ipcMain.handle('export:data', async (_e, p: ProviderId, what: 'snapshots' | 'days' | 'models' | 'tasks', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode) => {
+  ipcMain.handle('export:data', async (_e, p: ProviderId, what: 'snapshots' | 'days' | 'models' | 'tasks' | 'tokens', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode) => {
     const r = await dialog.showSaveDialog({ title: 'Экспорт', defaultPath: `limits-${p}-${what}.${format}` });
     if (r.canceled || !r.filePath) return null;
     const now = Date.now();
@@ -395,7 +403,10 @@ function registerIpc(): void {
       text = format === 'json' ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
     } else {
       const stats = service.getStats(p, period, mode);
-      if (what === 'tasks') {
+      if (what === 'tokens') {
+        const rows = service.tokenResponses(stats.from, stats.to);
+        text = format === 'json' ? JSON.stringify(rows, null, 2) : tokensCsv(rows);
+      } else if (what === 'tasks') {
         const tasks = service.listedTasks(stats.from, stats.to);
         text = format === 'json' ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
       } else {
@@ -547,6 +558,7 @@ void app.whenReady().then(async () => {
   let lanError: LanStatus | undefined;
   if (!DEMO) {
     cloud = new CloudTaskPoller(store, () => service.refresh());
+    tokenCollector = new CodexTokenCollector(store.tokens, () => service.refresh());
     try {
       const config = loadLanConfig(dataDir);
       if (config) {
@@ -607,9 +619,11 @@ void app.whenReady().then(async () => {
   service.start();
   lan?.start();
   cloud?.start();
+  tokenCollector?.start();
 });
 
 app.on('before-quit', () => {
+  tokenCollector?.close();
   cloud?.close();
   lan?.close();
   service?.stop();

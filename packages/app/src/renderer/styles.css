@@ -422,6 +422,16 @@ table {
   border-collapse: collapse;
   width: 100%;
 }
+
+.token-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  gap: 8px;
+}
+
+.token-table { overflow-x: auto; }
+.token-table .num { white-space: nowrap; }
+.token-source { display: block; margin-top: 3px; }
 th,
 td {
   text-align: left;

@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { cpSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = join(root, 'dist');
@@ -32,4 +33,8 @@ await Promise.all([
 for (const f of ['widget.html', 'dashboard.html', 'styles.css']) {
   cpSync(join(root, 'src/renderer', f), join(dist, 'renderer', f));
 }
+const require = createRequire(import.meta.url);
+const fzstdRoot = dirname(dirname(require.resolve('fzstd')));
+mkdirSync(join(dist, 'licenses'), { recursive: true });
+cpSync(join(fzstdRoot, 'LICENSE'), join(dist, 'licenses', 'fzstd.txt'));
 console.log('сборка готова:', dist);

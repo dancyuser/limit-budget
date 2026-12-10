@@ -19,7 +19,7 @@ import {
   type Snapshot,
 } from '@limit-budget/core';
 import { Store } from '../shared/db.js';
-import { blocksCsv, daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv } from '../shared/export.js';
+import { blocksCsv, daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv, tokensCsv } from '../shared/export.js';
 import { UsageService } from '../shared/service.js';
 import { LanHistory, loadLanConfig } from '../shared/lanSync.js';
 import { budgetSettings } from '../shared/settings.js';
@@ -29,7 +29,7 @@ const USAGE = `limit-budget — бюджетирование лимитов Code
 Команды:
   status   [--json]                              текущее состояние: факт, цель, «доступно сейчас»
   stats    [--period day|week|2weeks|month] [--mode rolling|calendar] [--json]
-  export   --what snapshots|days|models|tasks|blocks [--format csv|json] [--out файл]
+  export   --what snapshots|days|models|tasks|tokens|blocks [--format csv|json] [--out файл]
            [--period …] [--mode …]
   replay   [--from ГГГГ-ММ-ДД] [--to ГГГГ-ММ-ДД] [--json]   прогнать сохранённую историю через калькулятор
   gaps     [--days 7] [--max-gap 5]              пропуски в снимках за период (критерий «7 дней без пропусков»)
@@ -144,7 +144,10 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
         text = json ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
       } else {
         const stats = service.getStats(provider, kind, mode);
-        if (what === 'tasks') {
+        if (what === 'tokens') {
+          const rows = service.tokenResponses(stats.from, stats.to);
+          text = json ? JSON.stringify(rows, null, 2) : tokensCsv(rows);
+        } else if (what === 'tasks') {
           const tasks = service.listedTasks(stats.from, stats.to);
           text = json ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
         } else if (json) {

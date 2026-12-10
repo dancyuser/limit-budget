@@ -8,10 +8,13 @@ import { join } from 'node:path';
 import { DAY, MINUTE, groupTicks, type Snapshot, type TaskRecord, type Tick } from '@limit-budget/core';
 import type { Store } from './db.js';
 import { cloudStatusPattern, type CloudTask } from './tasks.js';
+import { isTokenResponse } from './tokenUsage.js';
+import type { TokenPeer, WireTokenResponse } from './tokenStore.js';
 
 const ENDPOINT = '/limit-budget/sync/v1';
 const HISTORY = 62 * DAY;
 const PAGE = 384;
+const TOKEN_PAGE = 192;
 const MAX_BODY = 768 * 1024;
 const MATCHING_SAMPLE = 2 * MINUTE;
 const EMPTY_CURSOR = { snapshot: 0, task: 0 };
@@ -35,7 +38,7 @@ export interface LanStatus {
   error: string | null;
 }
 
-type Cursor = typeof EMPTY_CURSOR;
+type Cursor = typeof EMPTY_CURSOR & { tokens?: number };
 interface Sample { ts: number; window: Snapshot['window']; usedPct: number; resetsAt: number | null }
 interface Task {
   id: number;
@@ -46,7 +49,7 @@ interface Task {
   effort: string | null;
   turnKey: string | null;
 }
-interface Page { snapshots: Sample[]; tasks: Task[]; cloud?: CloudTask[] }
+interface Page { snapshots: Sample[]; tasks: Task[]; cloud?: CloudTask[]; tokens?: WireTokenResponse[] }
 type Json = Record<string, unknown>;
 const isObject = (x: unknown): x is Json => typeof x === 'object' && x !== null && !Array.isArray(x);
 const number = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
@@ -112,8 +115,9 @@ export function loadLanConfig(dataDirectory: string): LanConfig | null {
 }
 
 function readCursor(x: unknown): Cursor {
-  if (!isObject(x) || !integer(x.snapshot) || !integer(x.task)) throw new Error('Некорректный курсор обмена');
-  return { snapshot: x.snapshot, task: x.task };
+  if (!isObject(x) || !integer(x.snapshot) || !integer(x.task) ||
+      (x.tokens !== undefined && !integer(x.tokens))) throw new Error('Некорректный курсор обмена');
+  return { snapshot: x.snapshot, task: x.task, tokens: x.tokens as number | undefined };
 }
 
 function readPage(x: unknown, now: number): Page {
@@ -146,6 +150,16 @@ function readPage(x: unknown, now: number): Page {
       }
     }
   }
+  if (x.tokens !== undefined) {
+    if (!Array.isArray(x.tokens) || x.tokens.length > TOKEN_PAGE) throw new Error('Некорректная страница токенов Codex');
+    let last = 0;
+    for (const token of x.tokens) {
+      if (!isObject(token) || !integer(token.seq) || token.seq <= last || !isTokenResponse(token.row, earliest, latest)) {
+        throw new Error('Некорректный расход ответа Codex');
+      }
+      last = token.seq;
+    }
+  }
   return x as unknown as Page;
 }
 
@@ -171,7 +185,7 @@ const peerSampleSql = "SELECT ts,window,used_pct AS usedPct,resets_at AS resetsA
 const taskColumns = 'id,start,"end",surface,model,effort,turn_key AS turnKey';
 
 class Replica {
-  private scope: string;
+  readonly scope: string;
   private acknowledgeKey: string;
 
   constructor(private store: Store, config: LanConfig) {
@@ -193,7 +207,7 @@ class Replica {
     const row = this.store.db.prepare(`SELECT
       (SELECT COALESCE(MAX(ts),0) FROM lan_snapshot WHERE scope=?) AS snapshot,
       (SELECT COALESCE(MAX(id),0) FROM lan_task WHERE scope=?) AS task`).get(this.scope, this.scope)!;
-    return { snapshot: Number(row.snapshot), task: Number(row.task) };
+    return { snapshot: Number(row.snapshot), task: Number(row.task), tokens: this.store.tokens.peerCursor(this.scope) };
   }
 
   acknowledged(): Cursor {
@@ -217,7 +231,8 @@ class Replica {
       WHERE provider='chatgpt' AND source='rollout' AND id>? AND "end">=? AND "end"<=?
       ORDER BY id LIMIT ?`).all(after.task, now - HISTORY, now, PAGE).map(toTask);
     const cloud = this.store.getCloudTasks(now - HISTORY, now, PAGE);
-    return { snapshots, tasks, cloud };
+    const tokens = after.tokens === undefined ? undefined : this.store.tokens.localPage(after.tokens, now - HISTORY, now + 5 * MINUTE, TOKEN_PAGE);
+    return { snapshots, tasks, cloud, tokens };
   }
 
   accept(page: Page, basedOn: Cursor = EMPTY_CURSOR): Cursor {
@@ -233,6 +248,7 @@ class Replica {
       if (basedOn.task <= before.task) {
         for (const x of page.tasks) t.run(this.scope, x.id, x.start, x.end, x.surface, x.model, x.effort, x.turnKey);
       }
+      if (page.tokens?.length && (basedOn.tokens ?? 0) <= (before.tokens ?? 0)) this.store.tokens.accept(this.scope, page.tokens);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -286,6 +302,10 @@ export class LanHistory {
 
   constructor(private store: Store, readonly config: LanConfig) {
     this.replica = new Replica(store, config);
+  }
+
+  tokenPeer(): TokenPeer {
+    return { scope: this.replica.scope, local: this.config.label, peer: this.config.peerLabel, primary: this.config.role === 'primary' };
   }
 
   ticks(from: number, to: number): Tick[] {
@@ -482,7 +502,9 @@ export class LanSync {
       const received = readPage(result.send, now);
       replica.accept(received);
       replica.remember(ack);
-      if ([send, received].some((page) => page.snapshots.length >= PAGE || page.tasks.length === PAGE)) delay = 1000;
+      if ((base.tokens === undefined && ack.tokens !== undefined) ||
+          [send, received].some((page) => page.snapshots.length >= PAGE || page.tasks.length === PAGE ||
+            page.tokens?.length === TOKEN_PAGE)) delay = 1000;
       this.update(null);
     } catch {
       this.update('Обмен недоступен. Локальная запись продолжается.');

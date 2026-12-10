@@ -1,5 +1,6 @@
 import type { Tick, UsageStats } from '@limit-budget/core';
 import type { ListedTask } from './tasks.js';
+import type { LocatedTokenResponse } from './tokenUsage.js';
 
 function cell(v: unknown): string {
   if (v === null || v === undefined) return '';
@@ -44,6 +45,15 @@ export function tasksCsv(tasks: ListedTask[]): string {
     tasks.map((t) => t.source === 'cloud'
       ? [null, null, t.surface, null, null, t.source, null, iso(t.updatedAt), t.status, t.taskKey]
       : [iso(t.start), iso(t.end), t.surface, t.model, t.effort, t.source, t.device, null, null, null]),
+  );
+}
+
+export function tokensCsv(rows: LocatedTokenResponse[]): string {
+  return toCsv(
+    ['time_utc', 'response_key', 'task_key', 'turn_key', 'thread_key', 'device', 'client', 'agent', 'model', 'effort',
+      'source', 'input', 'cached_input', 'uncached_input', 'cache_write_input', 'output', 'reasoning_output', 'total'],
+    rows.map((r) => [iso(r.ts), r.key, r.rootKey, r.turnKey, r.threadKey, r.device, r.client, r.agent, r.model, r.effort,
+      r.source, r.input, r.cached, r.cached === null ? null : r.input - r.cached, r.cacheWrite, r.output, r.reasoning, r.input + r.output]),
   );
 }
 

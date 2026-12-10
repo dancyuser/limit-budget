@@ -22,6 +22,7 @@ import {
 } from '@limit-budget/core';
 import { loadSettings, type AppSettings } from './settings.js';
 import type { CloudTask } from './tasks.js';
+import { TokenStore } from './tokenStore.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS limit_snapshot (
@@ -127,11 +128,13 @@ const strOrNull = (v: unknown): string | null => (v === null || v === undefined 
 
 export class Store {
   readonly db: DatabaseSync;
+  readonly tokens: TokenStore;
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.db.exec(SCHEMA);
+    this.tokens = new TokenStore(this.db);
     const taskColumns = this.db.prepare('PRAGMA table_info(task_run)').all();
     if (!taskColumns.some((column) => column.name === 'turn_key')) {
       this.db.exec('ALTER TABLE task_run ADD COLUMN turn_key TEXT');

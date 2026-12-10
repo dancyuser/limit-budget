@@ -16,14 +16,16 @@ import type { ListedTask } from '../shared/tasks.js';
 import { barChart, heatColor } from './charts.js';
 import { clear, h } from './dom.js';
 import { WEEKDAYS, dateTime, hours, pct, signed } from './format.js';
+import { tokenPanels } from './tokenPanels.js';
 
 const api = window.api;
 const root = document.getElementById('root')!;
 
-type Tab = 'overview' | 'models' | 'heatmap' | 'journal' | 'settings';
+type Tab = 'overview' | 'models' | 'tokens' | 'heatmap' | 'journal' | 'settings';
 const TABS: Array<[Tab, string]> = [
   ['overview', 'Обзор'],
   ['models', 'Задачи'],
+  ['tokens', 'Токены'],
   ['heatmap', 'Карта «час × день»'],
   ['journal', 'Журнал'],
   ['settings', 'Настройки'],
@@ -36,6 +38,9 @@ const ui = {
   mode: 'rolling' as PeriodMode,
   heat: 'pct7dPerHour' as 'pct7dPerHour' | 'pct5hPerHour' | 'minutes',
   taskSource: 'all' as 'all' | 'local' | 'cloud',
+  tokenKey: null as string | null,
+  tokenTaskLimit: 20,
+  tokenResponseLimit: 40,
 };
 if (!TABS.some(([t]) => t === ui.tab)) ui.tab = 'overview';
 
@@ -46,6 +51,7 @@ let stats: UsageStats | null = null;
 let tasks: ListedTask[] = [];
 let notes: StoredNote[] = [];
 let anomalies: StoredAnomaly[] = [];
+let renderRevision = 0;
 
 const main = h('main');
 const header = h('header');
@@ -90,10 +96,52 @@ async function refresh(): Promise<void> {
 }
 
 async function render(): Promise<void> {
+  const revision = ++renderRevision;
   renderHeader();
   clear(main);
   if (ui.tab === 'overview') main.append(...overview());
   if (ui.tab === 'models') main.append(...models());
+  if (ui.tab === 'tokens') {
+    const range = stats;
+    if (!range) return;
+    const exchange = exchangeStatus();
+    if (exchange) main.append(exchange);
+    main.append(h('div', { class: 'row-inline' },
+      seg(Object.entries(PERIOD_LABELS) as Array<[PeriodKind, string]>, ui.kind, (kind) => {
+        ui.kind = kind;
+        ui.tokenKey = null;
+        ui.tokenTaskLimit = 20;
+        void refresh();
+      }),
+      seg([['rolling', 'Скользящее окно'], ['calendar', 'Календарный период']], ui.mode, (mode) => {
+        ui.mode = mode;
+        ui.tokenKey = null;
+        void refresh();
+      }),
+      h('button', { onclick: () => void api.exportData(ui.provider, 'tokens', 'csv', ui.kind, ui.mode) }, 'Экспорт ответов CSV')));
+    const content = h('div', { class: 'token-panels' }, h('p', { class: 'empty' }, 'Загрузка…'));
+    main.append(content);
+    try {
+      const [overview, details] = await Promise.all([
+        api.getTokenOverview(range.from, range.to),
+        ui.tokenKey ? api.getTokenTask(range.from, range.to, ui.tokenKey) : Promise.resolve([]),
+      ]);
+      if (revision !== renderRevision) return;
+      clear(content);
+      content.append(...tokenPanels(overview, {
+        selected: ui.tokenKey, taskLimit: ui.tokenTaskLimit, responseLimit: ui.tokenResponseLimit, details,
+        select: (key) => {
+          ui.tokenKey = key;
+          ui.tokenResponseLimit = 40;
+          void render().then(() => document.getElementById('token-details')?.scrollIntoView({ block: 'start' }));
+        },
+        moreTasks: () => { ui.tokenTaskLimit += 20; void render(); },
+        moreResponses: () => { ui.tokenResponseLimit += 40; void render(); },
+      }));
+    } catch {
+      if (revision === renderRevision) content.replaceChildren(h('p', { class: 'empty' }, 'Не удалось прочитать статистику токенов.'));
+    }
+  }
   if (ui.tab === 'heatmap') main.append(...heatmap());
   if (ui.tab === 'journal') main.append(...journal());
   if (ui.tab === 'settings') main.append(...settingsTab());

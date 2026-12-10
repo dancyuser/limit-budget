@@ -11,6 +11,8 @@ import type { StoredAnomaly, StoredNote } from './db.js';
 import type { ViewState } from './service.js';
 import type { AppSettings, SoundChoice } from './settings.js';
 import type { ListedTask } from './tasks.js';
+import type { LocatedTokenResponse, TokenOverview } from './tokenUsage.js';
+import type { TokenCollectorStatus } from '../providers/codexTokenCollector.js';
 
 export interface SignalPayload {
   provider: ProviderId;
@@ -36,6 +38,8 @@ export interface Api {
   setMode(mode: AppMode): Promise<void>;
   getStats(provider: ProviderId, kind: PeriodKind, mode: PeriodMode): Promise<UsageStats>;
   getTasks(from: number, to: number): Promise<ListedTask[]>;
+  getTokenOverview(from: number, to: number): Promise<TokenOverview & { status: TokenCollectorStatus }>;
+  getTokenTask(from: number, to: number, task: string): Promise<LocatedTokenResponse[]>;
   listNotes(): Promise<StoredNote[]>;
   addNote(text: string, provider: ProviderId | null): Promise<void>;
   deleteNote(id: number): Promise<void>;
@@ -44,7 +48,7 @@ export interface Api {
   /** Открыть в проводнике папку с настройками и базой. */
   openDataFolder(): Promise<void>;
   testSound(kind: string): Promise<void>;
-  exportData(provider: ProviderId, what: 'snapshots' | 'days' | 'models' | 'tasks', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode): Promise<string | null>;
+  exportData(provider: ProviderId, what: 'snapshots' | 'days' | 'models' | 'tasks' | 'tokens', format: 'csv' | 'json', period: PeriodKind, mode: PeriodMode): Promise<string | null>;
   pickSoundFile(): Promise<string | null>;
   widget: {
     dragStart(): void;
