@@ -462,12 +462,14 @@ table {
 .table-scroll { max-width: 100%; overflow-x: auto; padding: 2px; }
 .table-scroll:focus-visible { outline-offset: -2px; }
 .table-scroll table { min-width: 500px; }
-.token-table table { min-width: max-content; }
+.token-table table { min-width: 0; }
 .table-scroll td, .table-scroll th { overflow-wrap: anywhere; }
-.token-table .num { white-space: nowrap; }
+.token-table td.num { white-space: nowrap; }
+.token-table th { overflow-wrap: normal; }
 .token-source { display: block; margin-top: 3px; }
 .token-detail-head { justify-content: space-between; }
 .token-detail-head h2 { margin: 0; }
+#token-details { scroll-margin-block-start: 10px; }
 .token-panels .table-scroll + button { margin-top: 12px; }
 th,
 td {

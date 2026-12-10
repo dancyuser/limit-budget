@@ -225,7 +225,11 @@ async function render(): Promise<void> {
         select: (key) => {
           ui.tokenKey = key;
           ui.tokenResponseLimit = 40;
-          void render().then(() => document.getElementById('token-details')?.focus());
+          void render().then(() => {
+            const panel = document.getElementById('token-details');
+            panel?.scrollIntoView({ block: 'start' });
+            panel?.focus({ preventScroll: true });
+          });
         },
         close: () => {
           const key = ui.tokenKey;

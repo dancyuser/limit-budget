@@ -1,6 +1,6 @@
 {
   "name": "@limit-budget/app",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "description": "Виджет лимитов Codex (Electron + TypeScript)",
   "main": "dist/main.js",

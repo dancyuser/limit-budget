@@ -538,6 +538,8 @@ async function runSmoke(): Promise<void> {
     store.tokens.ingest([
       { ...baseResponse, key: 'b'.repeat(64), threadKey: 'c'.repeat(64), client: 'desktop', agent: 'main' },
       { ...baseResponse, key: 'd'.repeat(64), threadKey: 'e'.repeat(64), client: 'cli', agent: 'subagent', cacheWrite: null },
+      ...Array.from({ length: 45 }, (_, i) => ({ ...baseResponse, key: i.toString(16).padStart(64, 'f'),
+        threadKey: 'c'.repeat(64), client: 'desktop' as const, agent: 'main' as const, input: 1_000_000, cached: 800_000 })),
     ], 'smoke', 'smoke-v1');
     openDashboard();
     for (const tab of ['overview', 'models', 'tokens', 'heatmap', 'journal', 'settings']) {
@@ -558,6 +560,11 @@ async function runSmoke(): Promise<void> {
           !(await exec(dashboard, 'document.querySelector("#token-details").innerText.includes("Субагент")'))) {
           throw new Error('Детали задачи или фокус недоступны');
         }
+        if (!(await exec(dashboard, `(() => {
+          const area = document.querySelector('main').getBoundingClientRect();
+          const close = document.querySelector('#token-details button').getBoundingClientRect();
+          return close.top >= area.top && close.bottom <= area.bottom;
+        })()`))) throw new Error('Кнопка закрытия длинных деталей вне видимой области');
         await exec(dashboard, 'document.querySelector("#token-details button").click()');
         if (!(await waitFor(dashboard, `${task}:focus[aria-expanded=false]`))) throw new Error('Фокус не вернулся к закрытой задаче');
         step('детали задачи, субагент и возврат фокуса');
@@ -577,7 +584,17 @@ async function runSmoke(): Promise<void> {
       }
       await shot(dashboard, `03-dashboard-${tab}`);
     }
+    dashboard?.setContentSize(854, 620);
+    await exec(dashboard, 'document.querySelector("[data-tab=tokens]").click()');
+    if (!(await waitFor(dashboard, 'main .token-table')) ||
+      !(await exec(dashboard, `(() => {
+        const region = document.querySelector('main .token-table');
+        return region.scrollWidth <= region.clientWidth + 1;
+      })()`))) throw new Error('Таблица задач не помещается в среднем окне');
+    await shot(dashboard, '04-medium-tokens');
     const before = service.settings;
+    await exec(dashboard, 'document.querySelector("[data-tab=settings]").click()');
+    if (!(await waitFor(dashboard, 'main .settings-table'))) throw new Error('Настройки не загрузились');
     await exec(dashboard, `(() => { const sound = document.querySelector('.settings-table select'); sound.value = 'tick'; sound.closest('tr').querySelector('[aria-label^="Прослушать"]').click(); })()`);
     await wait(200);
     if (service.settings !== before) throw new Error('Предпрослушивание изменило настройки');
