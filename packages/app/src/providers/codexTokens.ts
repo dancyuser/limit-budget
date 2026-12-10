@@ -31,6 +31,19 @@ function difference(total: TokenCounts, previous: TokenCounts): TokenCounts | nu
   return { input, cached, cacheWrite, output, reasoning };
 }
 
+export interface TokenParserCheckpoint {
+  thread: string | null;
+  turn: string | null;
+  root: string | null;
+  client: TokenResponse['client'];
+  agent: TokenResponse['agent'];
+  model: string | null;
+  effort: string | null;
+  precise: boolean;
+  inherited: boolean;
+  previous: TokenCounts | null;
+}
+
 /** The parser reads only numerical usage rows and allow-listed session/turn metadata. */
 export class CodexTokenParser {
   readonly responses: TokenResponse[] = [];
@@ -45,8 +58,30 @@ export class CodexTokenParser {
   private inherited = false;
   private previous: TokenCounts | null = null;
 
+  constructor(checkpoint?: TokenParserCheckpoint) {
+    if (!checkpoint) return;
+    this.thread = checkpoint.thread;
+    this.turn = checkpoint.turn;
+    this.root = checkpoint.root;
+    this.client = checkpoint.client;
+    this.agent = checkpoint.agent;
+    this.model = checkpoint.model;
+    this.effort = checkpoint.effort;
+    this.precise = checkpoint.precise;
+    this.inherited = checkpoint.inherited;
+    this.previous = checkpoint.previous;
+  }
+
+  checkpoint(): TokenParserCheckpoint {
+    return { thread: this.thread, turn: this.turn, root: this.root, client: this.client, agent: this.agent,
+      model: this.model, effort: this.effort, precise: this.precise, inherited: this.inherited, previous: this.previous };
+  }
+
   push(line: string): void {
-    if (!/token_usage_record|token_count|session_meta|turn_context|task_started|thread_settings_applied/.test(line)) return;
+    const type = /^\{"timestamp":"[^"]{1,80}","type":"([a-z_]{1,32})"/.exec(line)?.[1];
+    if (type && type !== 'event_msg') {
+      if (type !== 'token_usage_record' && type !== 'session_meta' && type !== 'turn_context') return;
+    } else if (!/token_usage_record|token_count|session_meta|turn_context|task_started|thread_settings_applied/.test(line)) return;
     let entry: Json | undefined;
     try { entry = object(JSON.parse(line)); } catch { return; }
     const p = object(entry?.payload);

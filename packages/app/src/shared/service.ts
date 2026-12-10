@@ -6,6 +6,7 @@ import {
   SignalEngine,
   attribute,
   computeStats,
+  periodRange,
   dailySeries,
   detectAnomalies,
   estimateK,
@@ -641,6 +642,14 @@ export class UsageService extends EventEmitter<ServiceEvents> {
 
   tokenResponses(from: number, to: number, root?: string) {
     return this.store.tokens.responses(from, to, this.history?.tokenPeer(), root);
+  }
+
+  tokenOverview(from: number, to: number) {
+    return this.store.tokens.overview(from, to, this.history?.tokenPeer());
+  }
+
+  period(kind: PeriodKind, mode: PeriodMode) {
+    return periodRange(kind, mode, this.clock(), this.schedule.tz);
   }
 
   /** Статистика за период по данным из базы. */

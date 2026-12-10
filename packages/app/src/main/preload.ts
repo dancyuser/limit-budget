@@ -20,6 +20,7 @@ const api: Api = {
   setSchedule: (s) => invoke('schedule:set', s),
   setMode: (m) => invoke('mode:set', m),
   getStats: (p, k, m) => invoke('stats:get', p, k, m),
+  getPeriod: (k, m) => invoke('stats:period', k, m),
   getTasks: (from, to) => invoke('tasks:get', from, to),
   getTokenOverview: (from, to) => invoke('tokens:overview', from, to),
   getTokenTask: (from, to, task) => invoke('tokens:task', from, to, task),

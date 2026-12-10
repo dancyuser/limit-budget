@@ -37,7 +37,7 @@ import { CodexRolloutSource } from '../providers/codexFiles.js';
 import { codexRolloutFixture } from '../providers/fixtures.js';
 import { Store } from '../shared/db.js';
 import { daysCsv, modelActivity, modelsCsv, snapshotsCsv, tasksCsv, tokensCsv } from '../shared/export.js';
-import { summarizeTokens, tokenKeyPattern } from '../shared/tokenUsage.js';
+import { tokenKeyPattern } from '../shared/tokenUsage.js';
 import { NetworkError } from '../shared/errors.js';
 import type { SignalPayload } from '../shared/ipc.js';
 import { UsageService, type ViewState } from '../shared/service.js';
@@ -57,8 +57,8 @@ const demoSpeed = (() => {
 })();
 
 app.setName('LimitBudget');
-// Для проверки со снимками экрана: без GPU захват страницы работает и в сеансе без дисплея.
-if (SMOKE) app.disableHardwareAcceleration();
+// Статичный виджет и таблицы не требуют аппаратного ускорения.
+app.disableHardwareAcceleration();
 app.setPath('userData', SMOKE && DEMO ? join(smokeDir, 'profile') : join(app.getPath('appData'), DEMO ? 'LimitBudget-demo' : 'LimitBudget'));
 const gotLock = DEMO || app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
@@ -76,6 +76,8 @@ let tokenCollector: CodexTokenCollector | undefined;
 let widget: BrowserWindow | null = null;
 let dashboard: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let trayImageKey = '';
+let trayTooltip = '';
 /** Только для проверки: демо-источник отвечает «нет связи» (--smoke-offline). */
 let demoOffline = false;
 let logFile = '';
@@ -205,7 +207,6 @@ function createWidget(): void {
       preload: preloadPath,
       contextIsolation: true,
       sandbox: true,
-      backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
       additionalArguments: DEMO ? ['--demo'] : [],
     },
@@ -291,13 +292,21 @@ function updateTray(view: ViewState): void {
   const p = view.providers.find((x) => x.id === 'chatgpt');
   const b = p?.budget;
   const week = b?.stale ? p?.tick?.u7d : b?.usedWeek ?? p?.tick?.u7d;
-  tray.setImage(nativeImage.createFromBuffer(gaugePng(32, (week ?? 0) / 100, trayColor(view))));
+  const color = trayColor(view);
+  const imageKey = JSON.stringify([week ?? 0, ...color]);
+  if (imageKey !== trayImageKey) {
+    trayImageKey = imageKey;
+    tray.setImage(nativeImage.createFromBuffer(gaugePng(32, (week ?? 0) / 100, color)));
+  }
   const fmt = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${Math.round(v)}%`);
-  tray.setToolTip(
+  const tip =
     p?.tick
       ? `Codex · 5ч ${fmt(b?.stale ? p.tick.u5h : b?.u5hEffective ?? p.tick.u5h)} · нед ${fmt(week)}${b?.stale ? ' · последний снимок' : ` / ${fmt(b?.target)} · доступно ${fmt(b?.available)}`}${view.mode === 'vacation' ? ' · отпуск' : ''}`
-      : 'Виджет лимитов',
-  );
+      : 'Виджет лимитов';
+  if (tip !== trayTooltip) {
+    trayTooltip = tip;
+    tray.setToolTip(tip);
+  }
 }
 
 function buildTrayMenu(): Menu {
@@ -367,9 +376,10 @@ function registerIpc(): void {
     tray?.setContextMenu(buildTrayMenu());
   });
   ipcMain.handle('stats:get', (_e, p: ProviderId, k: PeriodKind, m: PeriodMode) => service.getStats(p, k, m));
+  ipcMain.handle('stats:period', (_e, k: PeriodKind, m: PeriodMode) => service.period(k, m));
   ipcMain.handle('tasks:get', (_e, from: number, to: number) => service.listedTasks(from, to));
   ipcMain.handle('tokens:overview', (_e, from: number, to: number) => ({
-    ...summarizeTokens(service.tokenResponses(from, to)), status: tokenCollector?.status ?? 'ok',
+    ...service.tokenOverview(from, to), status: tokenCollector?.status ?? 'ok',
   }));
   ipcMain.handle('tokens:task', (_e, from: number, to: number, key: string) =>
     typeof key === 'string' && tokenKeyPattern.test(key) ? service.tokenResponses(from, to, key) : []);
@@ -402,14 +412,16 @@ function registerIpc(): void {
       const ticks = service.historyTicks(p, now - 62 * DAY, now);
       text = format === 'json' ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
     } else {
-      const stats = service.getStats(p, period, mode);
       if (what === 'tokens') {
-        const rows = service.tokenResponses(stats.from, stats.to);
+        const range = service.period(period, mode);
+        const rows = service.tokenResponses(range.from, range.to);
         text = format === 'json' ? JSON.stringify(rows, null, 2) : tokensCsv(rows);
       } else if (what === 'tasks') {
-        const tasks = service.listedTasks(stats.from, stats.to);
+        const range = service.period(period, mode);
+        const tasks = service.listedTasks(range.from, range.to);
         text = format === 'json' ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
       } else {
+        const stats = service.getStats(p, period, mode);
         const data = what === 'days' ? stats.days : modelActivity(stats);
         text = format === 'json' ? JSON.stringify(data, null, 2) : what === 'days' ? daysCsv(stats) : modelsCsv(stats);
       }

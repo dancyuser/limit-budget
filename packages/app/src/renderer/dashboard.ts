@@ -48,10 +48,13 @@ let view: ViewState | null = null;
 let settings: AppSettings;
 let schedule: Schedule;
 let stats: UsageStats | null = null;
+let tokenRange: Awaited<ReturnType<typeof api.getPeriod>> | null = null;
 let tasks: ListedTask[] = [];
 let notes: StoredNote[] = [];
 let anomalies: StoredAnomaly[] = [];
 let renderRevision = 0;
+let refreshing: Promise<void> | null = null;
+let dirty = false;
 
 const main = h('main');
 const header = h('header');
@@ -85,14 +88,52 @@ function renderHeader(): void {
 function go(t: Tab): void {
   ui.tab = t;
   location.hash = t;
-  void render();
+  renderRevision++;
+  renderHeader();
+  main.replaceChildren(h('p', { class: 'empty' }, 'Загрузка…'));
+  void refresh();
 }
 
-async function refresh(): Promise<void> {
-  [view, settings, schedule] = await Promise.all([api.getState(), api.getSettings(), api.getSchedule()]);
-  stats = await api.getStats(ui.provider, ui.kind, ui.mode);
-  [notes, anomalies, tasks] = await Promise.all([api.listNotes(), api.listAnomalies(), api.getTasks(stats.from, stats.to)]);
+async function readCurrentTab(): Promise<void> {
+  const { tab, kind, mode, provider } = ui;
+  const stale = () => tab !== ui.tab || kind !== ui.kind || mode !== ui.mode || provider !== ui.provider;
+  const [current, prefs, calendar, usage, range, savedNotes, savedAnomalies] = await Promise.all([
+    view ?? api.getState(),
+    tab === 'overview' || tab === 'settings' ? api.getSettings() : settings,
+    tab === 'overview' || tab === 'settings' ? api.getSchedule() : schedule,
+    tab === 'overview' || tab === 'models' || tab === 'heatmap' ? api.getStats(provider, kind, mode) : null,
+    tab === 'tokens' ? api.getPeriod(kind, mode) : null,
+    tab === 'journal' ? api.listNotes() : null,
+    tab === 'journal' ? api.listAnomalies() : null,
+  ]);
+  if (stale()) return;
+  if (tab === 'models' && usage) {
+    const rows = await api.getTasks(usage.from, usage.to);
+    if (stale()) return;
+    tasks = rows;
+  }
+  view ??= current;
+  settings = prefs;
+  schedule = calendar;
+  stats = usage;
+  tokenRange = range;
+  if (savedNotes) notes = savedNotes;
+  if (savedAnomalies) anomalies = savedAnomalies;
   await render();
+}
+
+function refresh(): Promise<void> {
+  dirty = true;
+  if (refreshing) return refreshing;
+  refreshing = (async () => {
+    while (dirty) {
+      dirty = false;
+      await readCurrentTab();
+    }
+  })().catch(() => {
+    main.replaceChildren(h('p', { class: 'empty' }, 'Не удалось загрузить данные.'));
+  }).finally(() => { refreshing = null; });
+  return refreshing;
 }
 
 async function render(): Promise<void> {
@@ -102,7 +143,7 @@ async function render(): Promise<void> {
   if (ui.tab === 'overview') main.append(...overview());
   if (ui.tab === 'models') main.append(...models());
   if (ui.tab === 'tokens') {
-    const range = stats;
+    const range = tokenRange;
     if (!range) return;
     const exchange = exchangeStatus();
     if (exchange) main.append(exchange);

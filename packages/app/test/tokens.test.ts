@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -88,6 +88,54 @@ describe('учёт токенов по ответам', () => {
       collector.close();
       db.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('возобновляет запись с сохранённой границы после перезапуска и перечитывает заменённый файл', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'limit-budget-token-resume-'));
+    const db = new Store(':memory:');
+    const file = join(dir, 'rollout-example.jsonl');
+    const initial = new CodexTokenCollector(db.tokens, () => {}, dir);
+    const second = new CodexTokenCollector(db.tokens, () => {}, dir);
+    try {
+      const old = response('resp_first', 'main-thread', 'root-turn', 50);
+      const next = response('resp_next', 'main-thread', 'root-turn', 70);
+      await writeFile(file, main + '\n' + old + '\n');
+      expect((await initial.scan()).imported).toBe(1);
+      initial.close();
+      const cut = next.length - 30;
+      await appendFile(file, next.slice(0, cut));
+      expect((await second.scan()).imported).toBe(0);
+      await appendFile(file, next.slice(cut) + '\n');
+      expect((await second.scan()).imported).toBe(1);
+      const newMeta = line('session_meta', { id: 'other-thread', source: 'cli' });
+      await writeFile(file, newMeta + '\n' + response('resp_replaced', 'other-thread', 'root-turn', 90) + '\n');
+      expect((await second.scan()).imported).toBe(1);
+      expect(db.tokens.responses(start, start + 500).map((row) => row.client)).toEqual(['desktop', 'desktop', 'cli']);
+    } finally {
+      initial.close();
+      second.close();
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('переиспользует сводку при пустом сдвиге периода и обновляет на границе или при импорте', () => {
+    const db = new Store(':memory:');
+    try {
+      const parser = new CodexTokenParser();
+      [main, response('resp_a', 'main-thread', 'root-turn', 10), response('resp_b', 'main-thread', 'root-turn', 30)]
+        .forEach((event) => parser.push(event));
+      db.tokens.ingest(parser.responses, 'file', 'v1');
+      const first = db.tokens.overview(start, start + 25);
+      expect(first.totals.responses).toBe(1);
+      expect(db.tokens.overview(start + 1, start + 26)).toBe(first);
+      expect(db.tokens.overview(start + 1, start + 30).totals.responses).toBe(2);
+      expect(db.tokens.overview(start + 11, start + 31).totals.responses).toBe(1);
+      db.tokens.ingest([{ ...parser.responses[0], key: 'f'.repeat(64), ts: start + 31 }], 'file', 'v2');
+      expect(db.tokens.overview(start + 11, start + 31).totals.responses).toBe(2);
+    } finally {
+      db.close();
     }
   });
 });

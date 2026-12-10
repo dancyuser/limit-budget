@@ -37,6 +37,7 @@ export interface Api {
   setSchedule(s: Schedule): Promise<void>;
   setMode(mode: AppMode): Promise<void>;
   getStats(provider: ProviderId, kind: PeriodKind, mode: PeriodMode): Promise<UsageStats>;
+  getPeriod(kind: PeriodKind, mode: PeriodMode): Promise<{ from: number; to: number }>;
   getTasks(from: number, to: number): Promise<ListedTask[]>;
   getTokenOverview(from: number, to: number): Promise<TokenOverview & { status: TokenCollectorStatus }>;
   getTokenTask(from: number, to: number, task: string): Promise<LocatedTokenResponse[]>;

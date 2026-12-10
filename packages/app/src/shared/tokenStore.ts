@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { LocatedTokenResponse, TokenResponse } from './tokenUsage.js';
+import { summarizeTokens, type LocatedTokenResponse, type TokenOverview, type TokenResponse } from './tokenUsage.js';
 
 export interface WireTokenResponse {
   seq: number;
@@ -20,11 +20,11 @@ CREATE TABLE IF NOT EXISTS lan_codex_response (
 CREATE INDEX IF NOT EXISTS ix_lan_codex_response_ts ON lan_codex_response(scope, ts);
 CREATE INDEX IF NOT EXISTS ix_lan_codex_response_root ON lan_codex_response(scope, root_key, ts);
 CREATE TABLE IF NOT EXISTS codex_response_file (
-  file_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL
+  file_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, checkpoint TEXT
 ) WITHOUT ROWID;
 `;
 
-type Result = Record<string, unknown>;
+const READ_PAGE = 256;
 
 export interface TokenPeer {
   scope: string;
@@ -34,22 +34,29 @@ export interface TokenPeer {
 }
 
 export class TokenStore {
+  private lastOverview?: { from: number; to: number; peer: string; dataVersion: number; value: TokenOverview };
+
   constructor(private readonly db: DatabaseSync) {
     db.exec(SCHEMA);
+    if (!db.prepare('PRAGMA table_info(codex_response_file)').all().some((column) => column.name === 'checkpoint')) {
+      db.exec('ALTER TABLE codex_response_file ADD COLUMN checkpoint TEXT');
+    }
   }
 
-  imported(file: string, fingerprint: string): boolean {
-    return this.db.prepare('SELECT fingerprint FROM codex_response_file WHERE file_key=?').get(file)?.fingerprint === fingerprint;
+  fileProgress(file: string): { fingerprint: string; checkpoint: string | null } | undefined {
+    return this.db.prepare('SELECT fingerprint,checkpoint FROM codex_response_file WHERE file_key=?').get(file) as
+      { fingerprint: string; checkpoint: string | null } | undefined;
   }
 
-  ingest(rows: TokenResponse[], file: string, fingerprint: string): number {
+  ingest(rows: TokenResponse[], file: string, fingerprint: string, checkpoint: string | null = null): number {
     const write = this.db.prepare('INSERT OR IGNORE INTO codex_response (response_key,ts,root_key,data) VALUES (?,?,?,?)');
     this.db.exec('BEGIN');
     try {
       let n = 0;
       for (const row of rows) n += Number(write.run(row.key, row.ts, row.rootKey, JSON.stringify(row)).changes);
-      this.db.prepare('INSERT OR REPLACE INTO codex_response_file VALUES (?,?)').run(file, fingerprint);
+      this.db.prepare('INSERT OR REPLACE INTO codex_response_file VALUES (?,?,?)').run(file, fingerprint, checkpoint);
       this.db.exec('COMMIT');
+      if (n) this.lastOverview = undefined;
       return n;
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -71,27 +78,60 @@ export class TokenStore {
     const write = this.db.prepare('INSERT OR IGNORE INTO lan_codex_response VALUES (?,?,?,?,?,?)');
     for (const { seq, row } of rows) {
       const { key, threadKey, rootKey, turnKey, ts, model, effort, client, agent, source, input, cached, cacheWrite, output, reasoning } = row;
-      write.run(scope, seq, key, ts, rootKey,
+      const result = write.run(scope, seq, key, ts, rootKey,
         JSON.stringify({ key, threadKey, rootKey, turnKey, ts, model, effort, client, agent, source, input, cached, cacheWrite, output, reasoning }));
+      if (result.changes) this.lastOverview = undefined;
     }
   }
 
   responses(from: number, to: number, peer?: TokenPeer, root?: string): LocatedTokenResponse[] {
+    return [...this.readResponses(from, to, peer, root)].sort((a, b) => a.ts - b.ts || a.key.localeCompare(b.key));
+  }
+
+  overview(from: number, to: number, peer?: TokenPeer): TokenOverview {
+    const identity = JSON.stringify(peer ?? null);
+    const version = Number(this.db.prepare('PRAGMA data_version').get()?.data_version);
+    const previous = this.lastOverview;
+    const reusable = previous && previous.peer === identity && previous.dataVersion === version &&
+      !this.hasResponses(Math.min(previous.from, from), Math.max(previous.from, from) - 1, peer) &&
+      !this.hasResponses(Math.min(previous.to, to) + 1, Math.max(previous.to, to), peer);
+    const value = reusable ? previous.value : summarizeTokens(this.readResponses(from, to, peer));
+    this.lastOverview = { from, to, peer: identity, dataVersion: version, value };
+    return value;
+  }
+
+  private hasResponses(from: number, to: number, peer?: TokenPeer): boolean {
+    if (from > to) return false;
+    return Boolean(this.db.prepare('SELECT 1 FROM codex_response WHERE ts BETWEEN ? AND ? LIMIT 1').get(from, to) ||
+      (peer && this.db.prepare('SELECT 1 FROM lan_codex_response WHERE scope=? AND ts BETWEEN ? AND ? LIMIT 1').get(peer.scope, from, to)));
+  }
+
+  private *readResponses(from: number, to: number, peer?: TokenPeer, root?: string): IterableIterator<LocatedTokenResponse> {
     const filter = 'ts>=? AND ts<=?' + (root ? ' AND root_key=?' : '');
     const args = root ? [from, to, root] : [from, to];
-    const local = this.db.prepare('SELECT data FROM codex_response WHERE ' + filter + ' ORDER BY seq').all(...args);
-    const remote = peer ? this.db.prepare('SELECT data FROM lan_codex_response WHERE scope=? AND ' + filter + ' ORDER BY seq')
-      .all(peer.scope, ...args) : [];
-    const seen = new Map<string, LocatedTokenResponse>();
-    const add = (rows: Result[], device: string | null) => {
-      for (const r of rows) {
-        const row = JSON.parse(String(r.data)) as TokenResponse;
-        if (!seen.has(row.key)) seen.set(row.key, { ...row, device });
+    const db = this.db;
+    const seen = peer ? new Set<string>() : undefined;
+    function* read(where: string, parameters: Array<string | number>, device: string | null): IterableIterator<LocatedTokenResponse> {
+      const select = db.prepare('SELECT seq,data FROM ' + where + ' AND seq>? ORDER BY seq LIMIT ?');
+      let after = 0;
+      for (;;) {
+        const page = select.all(...parameters, after, READ_PAGE);
+        for (const r of page) {
+          after = Number(r.seq);
+          const row = JSON.parse(String(r.data)) as LocatedTokenResponse;
+          if (seen?.has(row.key)) continue;
+          seen?.add(row.key);
+          row.device = device;
+          yield row;
+        }
+        if (page.length < READ_PAGE) return;
       }
-    };
-    if (peer && !peer.primary) add(remote, peer.peer);
-    add(local, peer?.local ?? null);
-    if (peer?.primary) add(remote, peer.peer);
-    return [...seen.values()].sort((a, b) => a.ts - b.ts || a.key.localeCompare(b.key));
+    }
+    const remote = 'lan_codex_response WHERE scope=? AND ' + filter;
+    if (peer && !peer.primary) yield* read(remote, [peer.scope, ...args], peer.peer);
+    // Full reports page by the primary key. The timestamp index otherwise re-sorts the whole range for each page.
+    const local = root ? 'codex_response' : 'codex_response NOT INDEXED';
+    yield* read(local + ' WHERE ' + filter, args, peer?.local ?? null);
+    if (peer?.primary) yield* read(remote, [peer.scope, ...args], peer.peer);
   }
 }

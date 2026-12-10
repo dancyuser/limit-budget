@@ -143,17 +143,19 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
         const ticks = service.historyTicks(provider, now - 62 * DAY, now);
         text = json ? JSON.stringify(ticks, null, 2) : snapshotsCsv(ticks);
       } else {
-        const stats = service.getStats(provider, kind, mode);
         if (what === 'tokens') {
-          const rows = service.tokenResponses(stats.from, stats.to);
+          const range = service.period(kind, mode);
+          const rows = service.tokenResponses(range.from, range.to);
           text = json ? JSON.stringify(rows, null, 2) : tokensCsv(rows);
         } else if (what === 'tasks') {
-          const tasks = service.listedTasks(stats.from, stats.to);
+          const range = service.period(kind, mode);
+          const tasks = service.listedTasks(range.from, range.to);
           text = json ? JSON.stringify(tasks, null, 2) : tasksCsv(tasks);
-        } else if (json) {
-          text = JSON.stringify(what === 'days' ? stats.days : what === 'models' ? modelActivity(stats) : stats.blocks, null, 2);
         } else {
-          text = what === 'days' ? daysCsv(stats) : what === 'models' ? modelsCsv(stats) : blocksCsv(stats);
+          const stats = service.getStats(provider, kind, mode);
+          text = json
+            ? JSON.stringify(what === 'days' ? stats.days : what === 'models' ? modelActivity(stats) : stats.blocks, null, 2)
+            : what === 'days' ? daysCsv(stats) : what === 'models' ? modelsCsv(stats) : blocksCsv(stats);
         }
       }
       if (typeof args.out === 'string') {
