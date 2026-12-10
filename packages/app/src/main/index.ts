@@ -525,10 +525,12 @@ async function runSmoke(): Promise<void> {
       report.afterRefresh = recovered;
     }
     openDashboard();
-    for (const tab of ['overview', 'models', 'heatmap', 'journal', 'settings']) {
+    for (const tab of ['overview', 'models', 'tokens', 'heatmap', 'journal', 'settings']) {
       if (!(await waitFor(dashboard, `[data-tab=${tab}]`))) throw new Error(`Не открылась вкладка ${tab}`);
       await exec(dashboard, `document.querySelector('[data-tab=${tab}]').click()`);
       if (!(await waitFor(dashboard, `[data-tab=${tab}].active`))) throw new Error(`Не выбрана вкладка ${tab}`);
+      const ready = tab === 'tokens' ? 'main .token-panels > :is(.panel, div.empty)' : 'main .panel';
+      if (!(await waitFor(dashboard, ready))) throw new Error(`Не загрузились данные вкладки ${tab}`);
       if (tab === 'models') {
         const tasks = String(await exec(dashboard, 'document.querySelector("main").innerText'));
         if (!tasks.includes('ChatGPT Desktop') || !tasks.includes('Codex CLI')) throw new Error('В таблице не видны оба клиента Codex');
